@@ -181,7 +181,7 @@ def sample_video_frames_rgb(video_path: str | Path, *, max_samples: int = 12) ->
             str(video_path),
             "-vf",
             vf,
-            "-vsync",
+            "-fps_mode",
             "vfr",
             "-frames:v",
             str(max_samples),

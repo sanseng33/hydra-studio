@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 import wave
 from pathlib import Path
 from typing import Any
 
 import httpx
+import imageio_ffmpeg
 import numpy as np
 from PIL import Image
 
@@ -17,6 +19,29 @@ from hydra_drama.config import HydraConfig
 from hydra_drama.pipeline import run_episode_pipeline
 
 
+def _make_valid_mp4_bytes(tmp_dir: Path, frames: int, *, with_audio: bool, idx: int) -> bytes:
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    out = tmp_dir / f"mock_clip_{idx}.mp4"
+    dur = frames / 24.0
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        f"color=c=0x2c3444:s=96x168:r=24:d={dur:.6f}",
+    ]
+    if with_audio:
+        cmd += ["-f", "lavfi", "-i", f"anullsrc=r=32000:cl=stereo:d={dur:.6f}"]
+    cmd += ["-frames:v", str(frames), "-c:v", "libx264", "-pix_fmt", "yuv420p"]
+    if with_audio:
+        cmd += ["-c:a", "aac", "-shortest"]
+    cmd.append(str(out))
+    subprocess.run(cmd, check=True)
+    return out.read_bytes()
 def _make_png_bytes(color: tuple[int, int, int] = (44, 52, 68)) -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", (96, 168), color).save(buf, format="PNG")
@@ -107,10 +132,10 @@ def test_full_m1_to_m5_pipeline_execution_and_manifest_resume(tmp_path: Path) ->
 
     # 2. Mock remote GPU ComfyUI HTTP server handling Stage 0, Stage 2, Stage 3, and Stage 4
     prompt_history: dict[str, dict[str, Any]] = {}
+    mp4_by_filename: dict[str, bytes] = {}
     queued_graphs: list[dict[str, Any]] = []
     png_payload = _make_png_bytes()
     wav_payload = _make_speech_wav_bytes(0.90)
-    mp4_payload = b"\x00\x00\x00\x18ftypmp42mock_video_stream"
 
     object_info = {
         "UNETLoader": {
@@ -198,7 +223,14 @@ def test_full_m1_to_m5_pipeline_execution_and_manifest_resume(tmp_path: Path) ->
                 elif ctype == "SaveAudio":
                     outputs[nid] = {"audio": [{"filename": f"{pid}_{nid}.wav", "subfolder": "", "type": "output"}]}
                 elif ctype == "SaveVideo":
-                    outputs[nid] = {"videos": [{"filename": f"{pid}_{nid}.mp4", "subfolder": "", "type": "output"}]}
+                    fname = f"{pid}_{nid}.mp4"
+                    r2v = next((v for v in wf.values() if v.get("class_type") == "MiniMaxH3ReferenceToVideo"), {})
+                    n_frames = int((r2v.get("inputs") or {}).get("length") or 56)
+                    has_aud = "ref_audios.ref_audio_0" in (r2v.get("inputs") or {})
+                    mp4_by_filename[fname] = _make_valid_mp4_bytes(
+                        tmp_path, n_frames, with_audio=has_aud, idx=len(queued_graphs)
+                    )
+                    outputs[nid] = {"videos": [{"filename": fname, "subfolder": "", "type": "output"}]}
             prompt_history[pid] = {"status": {"status_str": "success", "completed": True}, "outputs": outputs}
             return httpx.Response(200, json={"prompt_id": pid})
         if path.startswith("/history/"):
@@ -209,7 +241,7 @@ def test_full_m1_to_m5_pipeline_execution_and_manifest_resume(tmp_path: Path) ->
             if fname.endswith(".wav"):
                 return httpx.Response(200, content=wav_payload)
             if fname.endswith(".mp4"):
-                return httpx.Response(200, content=mp4_payload)
+                return httpx.Response(200, content=mp4_by_filename[fname])
             return httpx.Response(200, content=png_payload)
         return httpx.Response(404)
 
@@ -228,6 +260,7 @@ def test_full_m1_to_m5_pipeline_execution_and_manifest_resume(tmp_path: Path) ->
     assert set(res1.rendered_clips.keys()) == {"s1-1-p1", "s1-1-p2"}
     assert res1.master_result is not None
     assert res1.master_result.master_wav_path.exists()
+    assert res1.master_result.master_mp4_path is not None and res1.master_result.master_mp4_path.exists()
     assert res1.master_result.srt_path is not None and res1.master_result.srt_path.exists()
     assert res1.audit_report_path.exists()
 

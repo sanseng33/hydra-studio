@@ -1,8 +1,8 @@
 """Environment-agnostic model registry & GPU pod provisioning generator.
 
-Supports any ComfyUI deployment (Linux cloud pods, Docker containers, macOS, or Windows)
-by matching canonical model slots against `/object_info` regardless of subdirectory or
-path separator (`/` vs `\\`).
+Supports any ComfyUI deployment (Linux cloud pods, Google Colab, Docker containers, macOS,
+or Windows) by matching canonical model slots against `/object_info` regardless of subdirectory,
+quantization tier (`bf16` / `fp8` / `int8_convrot` / `nvfp4`), or path separator (`/` vs `\\`).
 """
 
 from __future__ import annotations
@@ -31,17 +31,18 @@ MODEL_CATALOG: tuple[ModelSlotSpec, ...] = (
         stage="stage4_h3",
         loader_class="UNETLoader",
         loader_input="unet_name",
-        comfy_subdir="models/diffusion_models/h3",
-        required=False,  # Preferred 8-step native; falls back to h3_unet_base + h3_turbo_lora
+        comfy_subdir="models/diffusion_models",
+        required=False,
         candidates=(
+            "fasth3_omniref_8step_pruned_bf16.safetensors",
+            "fasth3_omniref_8step_pruned_int8_convrot.safetensors",
             "fasth3_omniref_r2v_bf16.safetensors",
             "fasth3_omniref_r2v_int8_convrot.safetensors",
-            "FastH3-OmniRef-bf16.safetensors",
-            "FastH3_OmniRef_r2v_bf16.safetensors",
-            "minimax_fasth3_omniref_bf16.safetensors",
+            "fasth3_omniref_v2b25-49x050_int8_convrot_hq.safetensors",
+            "fasth3_omniref_v2b25-49x050_w4a8.safetensors",
         ),
-        hf_repo="FastVideo/FastH3-Omni",
-        hf_filename="fasth3_omniref_r2v_bf16.safetensors",
+        hf_repo="FastVideo/FastH3-Omni-Comfy",
+        hf_filename="diffusion_models/fasth3_omniref_8step_pruned_int8_convrot.safetensors",
         description="FastH3-OmniRef 8-step distilled joint audio-video UNet (recommended primary)",
     ),
     ModelSlotSpec(
@@ -49,14 +50,18 @@ MODEL_CATALOG: tuple[ModelSlotSpec, ...] = (
         stage="stage4_h3",
         loader_class="UNETLoader",
         loader_input="unet_name",
-        comfy_subdir="models/diffusion_models/h3",
-        required=False,  # Used for T8 TTS and as Stage 4 fallback when paired with h3_turbo_lora or 20 steps
+        comfy_subdir="models/diffusion_models",
+        required=False,
         candidates=(
             "minimax_h3_ref2va_bf16.safetensors",
+            "minimax_h3_ref2va_pruned_bf16.safetensors",
+            "minimax_h3_ref2va_pruned_fp8_scaled.safetensors",
+            "minimax_h3_ref2va_int8_convrot.safetensors",
             "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+            "Minimax-h3_Singularity_ref2va_v1.3_Pruned_w4a8.safetensors",
         ),
-        hf_repo="Comfy-Org/MiniMax-H3_ComfyUI",
-        hf_filename="split_files/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        hf_repo="Comfy-Org/MiniMax-H3",
+        hf_filename="diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
         description="MiniMax H3 Ref2VA base UNet (used by T8 SpeechStudio & base/LoRA fallback)",
     ),
     ModelSlotSpec(
@@ -64,15 +69,16 @@ MODEL_CATALOG: tuple[ModelSlotSpec, ...] = (
         stage="stage4_h3",
         loader_class="LoraLoaderModelOnly",
         loader_input="lora_name",
-        comfy_subdir="models/loras/h3",
-        required=False,  # Mandatory ONLY if h3_unet_base is used at steps <= 10
+        comfy_subdir="models/loras",
+        required=False,
         candidates=(
+            "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
             "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
             "minimax_h3_turbo_8step_bf16.safetensors",
         ),
-        hf_repo="Comfy-Org/MiniMax-H3_ComfyUI",
-        hf_filename="split_files/loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
-        description="8-step Turbo LoRA required when running non-distilled H3 base UNet at 8 steps",
+        hf_repo="Comfy-Org/MiniMax-H3",
+        hf_filename="loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+        description="Official Ref2V/FL2V Turbo LoRA required when accelerating non-distilled H3 base UNet",
     ),
     ModelSlotSpec(
         slot="h3_clip",
@@ -84,10 +90,11 @@ MODEL_CATALOG: tuple[ModelSlotSpec, ...] = (
         candidates=(
             "qwen3vl_32b_minimax_h3_bf16.safetensors",
             "qwen3vl_32b_minimax_h3_fp8.safetensors",
+            "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
             "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
         ),
-        hf_repo="Comfy-Org/MiniMax-H3_ComfyUI",
-        hf_filename="split_files/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        hf_repo="Comfy-Org/MiniMax-H3",
+        hf_filename="text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
         description="Qwen3-VL 32B multimodal encoder for MiniMax H3",
     ),
     ModelSlotSpec(
@@ -95,14 +102,17 @@ MODEL_CATALOG: tuple[ModelSlotSpec, ...] = (
         stage="stage4_h3",
         loader_class="VAELoader",
         loader_input="vae_name",
-        comfy_subdir="models/vae/h3",
+        comfy_subdir="models/vae",
         required=True,
         candidates=(
             "minimax_h3_video_vae_bf16.safetensors",
             "minimax_h3_video_vae_fp16.safetensors",
+            "minimax_h3_video_vae_int8_convrot.safetensors",
+            "minimax_h3_sol_vae_fp16.safetensors",
+            "minimax_h3_sol_vae_int8_convrot.safetensors",
         ),
-        hf_repo="Comfy-Org/MiniMax-H3_ComfyUI",
-        hf_filename="split_files/vae/minimax_h3_video_vae_fp16.safetensors",
+        hf_repo="Comfy-Org/MiniMax-H3",
+        hf_filename="vae/minimax_h3_video_vae_int8_convrot.safetensors",
         description="MiniMax H3 3D Video VAE",
     ),
     ModelSlotSpec(
@@ -110,11 +120,11 @@ MODEL_CATALOG: tuple[ModelSlotSpec, ...] = (
         stage="stage4_h3",
         loader_class="VAELoader",
         loader_input="vae_name",
-        comfy_subdir="models/vae/h3",
+        comfy_subdir="models/vae",
         required=True,
         candidates=("minimax_h3_audio_vae_fp32.safetensors",),
-        hf_repo="Comfy-Org/MiniMax-H3_ComfyUI",
-        hf_filename="split_files/vae/minimax_h3_audio_vae_fp32.safetensors",
+        hf_repo="Comfy-Org/MiniMax-H3",
+        hf_filename="vae/minimax_h3_audio_vae_fp32.safetensors",
         description="MiniMax H3 Stereo Audio VAE (fp32)",
     ),
     ModelSlotSpec(
@@ -127,11 +137,12 @@ MODEL_CATALOG: tuple[ModelSlotSpec, ...] = (
         candidates=(
             "qwen_image_edit_2511_bf16.safetensors",
             "qwen_image_edit_2511_fp8mixed.safetensors",
+            "qwen_image_edit_2511_int8_convrot.safetensors",
             "qwen_image_edit_2511_fp8_e4m3fn.safetensors",
         ),
-        hf_repo="Comfy-Org/Qwen-Image-Edit_ComfyUI",
-        hf_filename="split_files/diffusion_models/qwen_image_edit_2511_bf16.safetensors",
-        description="Qwen-Image-Edit-2511 (BF16) multi-reference 9:16 keyframe composer",
+        hf_repo="Comfy-Org/Qwen-Image-Edit",
+        hf_filename="split_files/diffusion_models/qwen_image_edit_2511_fp8mixed.safetensors",
+        description="Qwen-Image-Edit-2511 multi-reference 9:16 keyframe composer",
     ),
     ModelSlotSpec(
         slot="qwen_edit_clip",
@@ -144,9 +155,10 @@ MODEL_CATALOG: tuple[ModelSlotSpec, ...] = (
             "qwen_2.5_vl_7b.safetensors",
             "qwen_2.5_vl_7b_bf16.safetensors",
             "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+            "qwen_2.5_vl_7b_nvfp4.safetensors",
         ),
-        hf_repo="Comfy-Org/Qwen-Image_ComfyUI",
-        hf_filename="split_files/text_encoders/qwen_2.5_vl_7b.safetensors",
+        hf_repo="Comfy-Org/Qwen-Image",
+        hf_filename="split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
         description="Qwen2.5-VL 7B text/vision encoder for Qwen-Image-Edit-2511",
     ),
     ModelSlotSpec(
@@ -157,7 +169,7 @@ MODEL_CATALOG: tuple[ModelSlotSpec, ...] = (
         comfy_subdir="models/vae",
         required=True,
         candidates=("qwen_image_vae.safetensors",),
-        hf_repo="Comfy-Org/Qwen-Image_ComfyUI",
+        hf_repo="Comfy-Org/Qwen-Image",
         hf_filename="split_files/vae/qwen_image_vae.safetensors",
         description="Qwen-Image VAE for Stage 3 keyframe synthesis",
     ),
@@ -196,19 +208,21 @@ def render_bootstrap_script(comfy_dir: str = "/workspace/ComfyUI") -> str:
         "",
         f'COMFY_DIR="${{1:-{root}}}"',
         'echo "[hydra] Provisioning models into ${COMFY_DIR} ..."',
-        "command -v hf >/dev/null 2>&1 && HF_CLI='hf download' || HF_CLI='huggingface-cli download'",
+        "command -v aria2c >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq aria2)",
         "",
     ]
     for spec in MODEL_CATALOG:
+        if not spec.required and spec.slot not in ("h3_unet_distilled",):
+            continue
         target_dir = f"${{COMFY_DIR}}/{spec.comfy_subdir}"
         target_name = normalize_comfy_model_basename(spec.hf_filename)
+        url = f"https://huggingface.co/{spec.hf_repo}/resolve/main/{spec.hf_filename}"
         lines.extend(
             [
                 f"# [{spec.slot}] {spec.description}",
                 f'mkdir -p "{target_dir}"',
                 f'if [ ! -f "{target_dir}/{target_name}" ]; then',
-                f'  $HF_CLI "{spec.hf_repo}" "{spec.hf_filename}" --local-dir "/tmp/hydra_hf_{spec.slot}"',
-                f'  mv "/tmp/hydra_hf_{spec.slot}/{spec.hf_filename}" "{target_dir}/{target_name}"',
+                f'  aria2c -c -x 16 -s 16 -k 4M -d "{target_dir}" -o "{target_name}" "{url}"',
                 "fi",
                 "",
             ]

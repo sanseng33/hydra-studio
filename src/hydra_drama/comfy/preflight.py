@@ -23,11 +23,6 @@ class PreflightError(RuntimeError):
 
 
 REQUIRED_STAGE_NODES: dict[str, tuple[str, ...]] = {
-    "stage2_tts": (
-        "MiniMaxH3SpeechPlanT8",
-        "MiniMaxH3SpeechStudioT8",
-        "SaveAudio",
-    ),
     "stage3_keyframe": (
         "TextEncodeQwenImageEditPlus",
         "EmptySD3LatentImage",
@@ -45,6 +40,12 @@ REQUIRED_STAGE_NODES: dict[str, tuple[str, ...]] = {
         "SaveVideo",
     ),
 }
+
+OPTIONAL_T8_SPEECH_NODES: tuple[str, ...] = (
+    "MiniMaxH3SpeechPlanT8",
+    "MiniMaxH3SpeechStudioT8",
+    "SaveAudio",
+)
 
 
 class ResolvedH3SamplingPlan(BaseModel):
@@ -69,6 +70,7 @@ class PreflightReport(BaseModel):
 
     comfy_url: str
     gpu_devices: list[str] = Field(default_factory=list)
+    tts_backend: Literal["comfy_t8", "local_edge_tts"] = "local_edge_tts"
     missing_nodes: dict[str, list[str]] = Field(default_factory=dict)
     resolved_models: dict[str, str] = Field(default_factory=dict)
     missing_models: list[str] = Field(default_factory=list)
@@ -191,6 +193,9 @@ def inspect_comfy_environment(
     ]
 
     available_nodes = set(object_info.keys())
+    has_t8 = all(n in available_nodes for n in OPTIONAL_T8_SPEECH_NODES)
+    tts_backend: Literal["comfy_t8", "local_edge_tts"] = "comfy_t8" if has_t8 else "local_edge_tts"
+
     missing_nodes: dict[str, list[str]] = {}
     for stage, req_nodes in REQUIRED_STAGE_NODES.items():
         missing = [n for n in req_nodes if n not in available_nodes]
@@ -223,6 +228,7 @@ def inspect_comfy_environment(
     return PreflightReport(
         comfy_url=comfy_url,
         gpu_devices=devices,
+        tts_backend=tts_backend,
         missing_nodes=missing_nodes,
         resolved_models=resolved_models,
         missing_models=missing_models,

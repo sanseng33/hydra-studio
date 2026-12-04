@@ -84,6 +84,7 @@ def preflight_cmd(
 
     console.print(f"[bold]ComfyUI Host:[/bold] {report.comfy_url}")
     console.print(f"[bold]GPUs:[/bold] {', '.join(report.gpu_devices) or 'Unknown'}")
+    console.print(f"[bold]TTS Backend:[/bold] {report.tts_backend}")
 
     if report.h3_plan:
         p = report.h3_plan
