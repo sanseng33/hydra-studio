@@ -32,16 +32,18 @@ def _language_tag_for_line(text: str) -> str:
 
 
 def _sanitize_spoken_line_for_d_tag(text: str) -> str:
-    # Remove quotes and dashes inside <d> that H3 may render as visual typography
+    # Remove quotes, ellipses, and dashes inside <d> that trigger H3's burned-in subtitle prior
     cleaned = text.replace("“", "").replace("”", "").replace('"', "").replace("「", "").replace("」", "")
-    cleaned = cleaned.replace("——", "，").replace("--", ", ")
-    return cleaned.strip()
+    cleaned = cleaned.replace("……", "").replace("...", "").replace("——", "，").replace("--", ", ")
+    return cleaned.strip(" ，。！？!?")
 
 
 def compile_h3_omniref_prompt(
     shot: ShotSpec,
     scene: SceneSpec,
     characters_on_screen: list[CharacterSpec],
+    *,
+    include_verbatim_d_tag: bool = False,
 ) -> CompiledH3Prompt:
     """Compile positive & negative prompts and audio-attachment decision for `MiniMaxH3ReferenceToVideo`."""
     if shot.timeline is None:
@@ -122,9 +124,15 @@ def compile_h3_omniref_prompt(
             listener_clause = (
                 f"（同时<Subject {other_subjs[0]}>保持倾听微反应，双唇闭合）" if other_subjs else ""
             )
+            if include_verbatim_d_tag:
+                speech_clause = f"自然发声 <d>[{lang}] {line_clean}</d>"
+            else:
+                # When `<Audio 1>: fully_copy` is attached via AudioVAE, withholding literal Hanzi
+                # from the visual prompt makes burned-in Chinese subtitles impossible while keeping
+                # 100% waveform-driven phonetic lip-sync.
+                speech_clause = "双唇与面部肌肉严格跟随<Audio 1>的语音波形节奏自然开口说话（lip-sync strictly to <Audio 1>）"
             segments.append(
-                f"{st:.2f}s–{en:.2f}s：<Subject {subj_no}>{emo_hint}开口说："
-                f"<d>[{lang}] {line_clean}</d>{listener_clause}"
+                f"{st:.2f}s–{en:.2f}s：<Subject {subj_no}>{emo_hint}{speech_clause}{listener_clause}"
             )
 
             if pos + 1 < len(onscreen_turns):

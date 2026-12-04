@@ -89,9 +89,25 @@ def run_stage0_assets(
             )
         )
 
-    # 2. Human character 6-view reference sets
+    # 2. Human character reference views (synthesize only views actually needed by episode shots,
+    # always starting with `closeup_front` as canonical identity anchor)
+    needed_views_by_char: dict[str, list[ViewType]] = {}
+    for shot in updated.shots:
+        for cid in shot.character_ids:
+            char_obj = updated.characters.get(cid)
+            if not char_obj or char_obj.entity_kind != "human":
+                continue
+            bucket = needed_views_by_char.setdefault(cid, ["closeup_front"])
+            req_view = char_obj.select_best_view_type(
+                shot.framing,
+                shot.camera_angle,
+                hidden_face=(cid in shot.hidden_face_ids),
+            )
+            if req_view not in bucket:
+                bucket.append(req_view)
+
     for c_idx, char in enumerate(updated.characters.values()):
-        if char.entity_kind != "human":
+        if char.entity_kind != "human" or char.id not in needed_views_by_char:
             continue
         cdir = chars_dir / char.id
         cdir.mkdir(parents=True, exist_ok=True)
@@ -102,7 +118,7 @@ def run_stage0_assets(
         elif "closeup_front" in char.views and Path(char.views["closeup_front"]).exists():
             base_remote = client.upload_input_asset(char.views["closeup_front"], category="char_seeds")
 
-        for v_idx, vt in enumerate(CANONICAL_VIEWS):
+        for v_idx, vt in enumerate(needed_views_by_char[char.id]):
             existing = char.views.get(vt)
             if existing and Path(existing).exists():
                 if base_remote is None and vt == "closeup_front":

@@ -95,6 +95,10 @@ def run_episode_pipeline(
                 s.continuity_mode = "fresh_anchor"
                 s.carry_from_shot_id = None
         working_spec.shots = filtered
+        used_scenes = {s.scene_id for s in filtered}
+        working_spec.scenes = {
+            sid: sc for sid, sc in working_spec.scenes.items() if sid in used_scenes
+        }
 
     manifest = RunManifest.load_or_create(
         manifest_path,

@@ -82,6 +82,8 @@ class H3EngineConfig(BaseModel):
     shift_audio: float = Field(default=3.0, gt=0.0)
     cfg: float = Field(default=1.0, ge=1.0)
     low_vram_head_chunks: int = Field(default=0, ge=0)
+    render_width: int | None = Field(default=None, ge=256)
+    render_height: int | None = Field(default=None, ge=256)
     unet_override: str | None = None
     turbo_lora_override: str | None = None
     clip_override: str | None = None

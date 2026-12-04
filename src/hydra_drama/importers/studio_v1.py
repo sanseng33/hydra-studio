@@ -57,6 +57,28 @@ _POLLUTED_POSITIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _INDIRECT_BLUE_CUE_RE = re.compile(r"^[，,\s]*蓝光映在角色脸上\s*[，,]\s*神情专注\s*[，,；。]?\s*")
+_SPEAKER_PREFIX_RE = re.compile(
+    r"^[\u4e00-\u9fffA-Za-z0-9_]{1,10}(?:\s*[（(][^）)]*[）)])*\s*[：:]\s*"
+)
+_LEADING_DIRECTION_PAREN_RE = re.compile(r"^\s*[（(]([^）)]{1,12})[）)]\s*")
+
+
+def _sanitize_raw_dialogue_line(raw_line: str) -> tuple[str, str]:
+    """Strip accidental `角色名（状态）（语气）：` prefixes from legacy Studio dialogue strings."""
+    txt = raw_line.strip()
+    extracted_dir = ""
+    parens_in_prefix = re.findall(r"[（(]([^）)]+)[）)]", txt.split("：", 1)[0] if "：" in txt else "")
+    txt = _SPEAKER_PREFIX_RE.sub("", txt)
+    while True:
+        m = _LEADING_DIRECTION_PAREN_RE.match(txt)
+        if not m:
+            break
+        parens_in_prefix.append(m.group(1))
+        txt = txt[m.end() :]
+    for p in parens_in_prefix:
+        if not re.search(r"变帅|变身|前|后|状态|形态|版", p):
+            extracted_dir = p.strip()
+    return txt.strip().strip("“”\"'「」『』"), extracted_dir
 
 
 def _deterministic_seed(project_id: str, shot_id: str) -> int:
@@ -307,7 +329,7 @@ def import_studio_pack(
             for t_i, dl in enumerate(rs["dialogueLines"]):
                 if not isinstance(dl, dict):
                     continue
-                txt = str(dl.get("text") or "").strip().strip("“”\"'「」『』")
+                txt, dir_emo = _sanitize_raw_dialogue_line(str(dl.get("text") or ""))
                 if not txt:
                     continue
                 spk = str(dl.get("speaker") or rs.get("speaker") or (human_cids[0] if human_cids else "vo_narrator"))
@@ -326,12 +348,12 @@ def import_studio_pack(
                         speaker_id=spk,
                         text=txt,
                         delivery="offscreen_vo" if is_vo else "onscreen",
-                        emotion=str(dl.get("emotion") or rs.get("emotion") or ""),
+                        emotion=str(dl.get("emotion") or dir_emo or rs.get("emotion") or ""),
                         voice_override=_parse_voice(dl.get("voice"), spk),
                     )
                 )
         else:
-            line_txt = str(rs.get("dialogue") or "").strip().strip("“”\"'「」『』")
+            line_txt, dir_emo = _sanitize_raw_dialogue_line(str(rs.get("dialogue") or ""))
             if line_txt:
                 spk = str(rs.get("speaker") or (human_cids[0] if human_cids else "vo_narrator"))
                 if spk not in characters:
@@ -352,7 +374,7 @@ def import_studio_pack(
                         speaker_id=spk,
                         text=line_txt,
                         delivery="offscreen_vo" if is_vo else "onscreen",
-                        emotion=str(rs.get("emotion") or ""),
+                        emotion=str(dir_emo or rs.get("emotion") or ""),
                     )
                 )
 

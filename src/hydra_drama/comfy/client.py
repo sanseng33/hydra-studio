@@ -127,9 +127,18 @@ class ComfyHttpClient:
 
     def wait_for_history(self, prompt_id: str) -> dict[str, Any]:
         deadline = time.monotonic() + self.cfg.timeout_sec
+        transient_failures = 0
         while time.monotonic() < deadline:
-            resp = self._http.get(f"/history/{prompt_id}")
-            resp.raise_for_status()
+            try:
+                resp = self._http.get(f"/history/{prompt_id}")
+                resp.raise_for_status()
+                transient_failures = 0
+            except (httpx.TransportError, httpx.HTTPStatusError):
+                transient_failures += 1
+                if transient_failures > self.cfg.max_retries + 2:
+                    raise
+                time.sleep(self.cfg.poll_interval_sec * 2)
+                continue
             hist = resp.json()
             if prompt_id in hist:
                 entry = hist[prompt_id]

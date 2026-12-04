@@ -8,6 +8,8 @@ comfy:
 h3:
   prefer_distilled_omniref: true
   steps_distilled: 8
+  render_width: 544                 # 9:16 540p/960p grid (3x faster + safe 40GB VRAM margin with NAG)
+  render_height: 960
   sampler_name: "res_multistep"
   scheduler: "beta"                 # Official ComfyUI 0.47 H3 recommendation for multi-ref stability
   shift_video: 12.0

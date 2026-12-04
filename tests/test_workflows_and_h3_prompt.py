@@ -105,7 +105,7 @@ def test_h3_prompt_and_graph_across_dialogue_and_offscreen_vo() -> None:
     assert "<Subject 2>（吴耐）" in comp_dlg.positive_prompt
     assert "<Picture 3>" in comp_dlg.positive_prompt
     assert "<Audio 1>: fully_copy" in comp_dlg.positive_prompt
-    assert "<d>[Chinese] 是你扔的？</d>" in comp_dlg.positive_prompt
+    assert "是你扔的" not in comp_dlg.positive_prompt  # Withheld so H3 cannot paint Hanzi subtitles!
     assert "自然柔和的现场光" not in comp_dlg.positive_prompt
 
     wf_dlg = build_h3_omniref_workflow(

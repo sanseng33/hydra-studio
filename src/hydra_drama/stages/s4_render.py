@@ -215,8 +215,8 @@ def run_stage4_and_5_render(
                 keyframe_remote=opening_remote,
                 character_remotes=char_remotes,
                 ref_audio_remote=audio_remote,
-                width=cfg.render.width,
-                height=cfg.render.height,
+                width=cfg.h3.render_width or cfg.render.width,
+                height=cfg.h3.render_height or cfg.render.height,
                 target_frames=shot.timeline.target_frames,
                 fps=shot.timeline.fps,
                 seed=cur_seed,
@@ -255,8 +255,8 @@ def run_stage4_and_5_render(
                 break
 
             # Targeted self-healing before next attempt:
-            if not qa_metrics.get("flash_passed", True):
-                nag_boost += 1.25  # Strengthen NAG attention suppression against sparks/yellow flash
+            if not qa_metrics.get("flash_passed", True) or not qa_metrics.get("ocr_passed", True):
+                nag_boost += 1.5  # Strengthen NAG attention suppression against sparks & burned-in subtitles
             if not qa_metrics.get("identity_passed", True) and attempt + 1 < max_attempts:
                 re_kf = run_dir / "s3_keyframes" / f"{shot.id}_reanchor_{attempt + 1}.png"
                 cur_opening_png, _ = synthesize_single_shot_keyframe(
