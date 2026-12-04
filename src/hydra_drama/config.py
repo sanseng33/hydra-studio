@@ -1,0 +1,157 @@
+"""Typed, host-agnostic runtime configuration for Hydra."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ComfyConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(default="http://127.0.0.1:8188", description="Remote or local ComfyUI HTTP base URL")
+    timeout_sec: float = Field(default=3600.0, gt=0)
+    poll_interval_sec: float = Field(default=2.0, gt=0)
+    connect_timeout_sec: float = Field(default=15.0, gt=0)
+    max_retries: int = Field(default=2, ge=0)
+    free_vram_on_stage_switch: bool = True
+    upload_prefix: str = "hydra"
+
+
+class RenderConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    width: int = Field(default=768, ge=256)
+    height: int = Field(default=1344, ge=256)
+    fps: int = Field(default=24, ge=1)
+    seed_base: int = Field(default=2026120401, ge=0)
+
+
+class TimelineConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    fps: int = Field(default=24, ge=1)
+    h3_grid_stride: int = Field(default=17, ge=1)
+    h3_grid_offset: int = Field(default=5, ge=0)
+    min_frames: int = Field(default=39, ge=5)
+    max_frames: int = Field(default=243, ge=22)
+    default_pre_roll_sec: float = Field(default=0.45, ge=0.0)
+    default_turn_gap_sec: float = Field(default=0.25, ge=0.0)
+    default_post_roll_sec: float = Field(default=0.35, ge=0.0)
+    min_visual_sec: float = Field(default=2.0, gt=0.0)
+    audio_sample_rate: int = Field(default=32000, ge=16000)
+    audio_channels: int = Field(default=2, ge=1, le=2)
+
+
+class KeyframeConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    backend: Literal["qwen_edit_2511", "flux_kontext"] = "qwen_edit_2511"
+    steps: int = Field(default=20, ge=4)
+    cfg: float = Field(default=2.5, ge=1.0)
+    max_carry_hops: int = Field(default=2, ge=0, le=4)
+    max_luma_drift: float = Field(default=12.0, gt=0.0)
+    max_yellow_drift: float = Field(default=6.0, gt=0.0)
+    max_highlight_clip_ratio: float = Field(default=0.03, gt=0.0, le=1.0)
+    min_arcface_sim: float = Field(default=0.45, ge=0.0, le=1.0)
+    max_retries: int = Field(default=3, ge=0)
+
+
+class NAGConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    scale: float = Field(default=4.5, ge=0.0)
+    alpha: float = Field(default=0.35, ge=0.0, le=1.0)
+    tau: float = Field(default=2.5, ge=1.0)
+
+
+class H3EngineConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prefer_distilled_omniref: bool = True
+    steps_distilled: int = Field(default=8, ge=4, le=16)
+    steps_base: int = Field(default=20, ge=12, le=60)
+    sampler_name: str = "res_multistep"
+    scheduler: str = "simple"
+    shift_video: float = Field(default=12.0, gt=0.0)
+    shift_audio: float = Field(default=3.0, gt=0.0)
+    cfg: float = Field(default=1.0, ge=1.0)
+    low_vram_head_chunks: int = Field(default=0, ge=0)
+    unet_override: str | None = None
+    turbo_lora_override: str | None = None
+    clip_override: str | None = None
+    video_vae_override: str | None = None
+    audio_vae_override: str | None = None
+    nag: NAGConfig = Field(default_factory=NAGConfig)
+
+
+class QAConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    min_arcface_sim: float = Field(default=0.42, ge=0.0, le=1.0)
+    ocr_sample_frames: int = Field(default=10, ge=1)
+    ocr_min_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
+    max_frame_luma_jump: float = Field(default=26.0, gt=0.0)
+    max_yellow_burn_ratio: float = Field(default=0.04, gt=0.0, le=1.0)
+    max_video_retries: int = Field(default=2, ge=0)
+
+
+class MasterConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    sample_rate: int = Field(default=48000, ge=16000)
+    target_lufs: float = Field(default=-14.0, le=0.0)
+    true_peak_db: float = Field(default=-1.5, le=0.0)
+    bgm_duck_db: float = Field(default=-10.0, le=0.0)
+    export_srt: bool = True
+
+
+class HydraConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    comfy: ComfyConfig = Field(default_factory=ComfyConfig)
+    render: RenderConfig = Field(default_factory=RenderConfig)
+    timeline: TimelineConfig = Field(default_factory=TimelineConfig)
+    keyframe: KeyframeConfig = Field(default_factory=KeyframeConfig)
+    h3: H3EngineConfig = Field(default_factory=H3EngineConfig)
+    qa: QAConfig = Field(default_factory=QAConfig)
+    master: MasterConfig = Field(default_factory=MasterConfig)
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, val in override.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
+def default_config_path() -> Path:
+    return Path(__file__).resolve().parents[2] / "configs" / "default.yaml"
+
+
+def load_config(path: str | Path | None = None, *, comfy_url: str | None = None) -> HydraConfig:
+    raw: dict[str, Any] = {}
+    base_file = default_config_path()
+    if base_file.exists():
+        raw = yaml.safe_load(base_file.read_text(encoding="utf-8")) or {}
+    if path is not None:
+        user_data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        raw = _deep_merge(raw, user_data)
+
+    env_url = os.environ.get("HYDRA_COMFY_URL")
+    effective_url = comfy_url or env_url
+    if effective_url:
+        raw.setdefault("comfy", {})["url"] = effective_url.rstrip("/")
+    elif "comfy" in raw and "url" in raw["comfy"]:
+        raw["comfy"]["url"] = str(raw["comfy"]["url"]).rstrip("/")
+
+    return HydraConfig.model_validate(raw)

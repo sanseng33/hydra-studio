@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hydra-drama"
+version = "0.1.0"
+description = "Unified Audio-First + Keyframe-Anchored + FastH3-OmniRef AI Short-Drama Pipeline"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.8.0",
+    "pyyaml>=6.0.1",
+    "httpx>=0.27.0",
+    "websockets>=12.0",
+    "typer>=0.12.3",
+    "rich>=13.7.1",
+    "numpy>=1.26.4",
+    "pillow>=10.4.0",
+]
+
+[project.optional-dependencies]
+vision = [
+    "opencv-python-headless>=4.10.0",
+    "rapidocr-onnxruntime>=1.3.24",
+    "insightface>=0.7.3",
+    "onnxruntime>=1.18.0",
+]
+media = [
+    "imageio-ffmpeg>=0.5.1",
+]
+dev = [
+    "pytest>=8.2.0",
+    "pytest-cov>=5.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+hydra = "hydra_drama.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hydra_drama"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

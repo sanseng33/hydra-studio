@@ -1,0 +1,265 @@
+"""Stage 3 orchestrator: 9:16 Shot Keyframe Synthesis, Photometric Carry Guard & Storyboard Sheet."""
+
+from __future__ import annotations
+
+import math
+import shutil
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+from ..comfy.client import ComfyHttpClient
+from ..comfy.preflight import PreflightReport
+from ..config import HydraConfig
+from ..gates.identity import ArcFaceIdentityGate
+from ..gates.ocr_logo import CleanTextGate
+from ..gates.photometric import check_carry_photometric_drift, load_rgb_uint8
+from ..schema.assets import CharacterSpec
+from ..schema.episode import HydraEpisodeSpec, ShotSpec
+from ..schema.manifest import ArtifactRecord, RunManifest, compute_stage_digest, sha256_file
+from ..workflows.keyframe_qwen2511 import build_qwen2511_keyframe_workflow
+
+
+def render_storyboard_contact_sheet(
+    shot_keyframes: list[tuple[ShotSpec, Path]],
+    dest: Path,
+    *,
+    thumb_width: int = 256,
+    thumb_height: int = 455,
+    columns: int = 4,
+) -> Path:
+    """Compose a visual 9:16 Storyboard Contact Sheet PNG across all shots in the episode."""
+    if not shot_keyframes:
+        raise ValueError("No keyframes provided for storyboard contact sheet")
+    cols = max(1, min(columns, len(shot_keyframes)))
+    rows = math.ceil(len(shot_keyframes) / cols)
+    pad = 12
+    header_h = 26
+    cell_w = thumb_width + pad * 2
+    cell_h = thumb_height + header_h + pad * 2
+
+    canvas = Image.new("RGB", (cols * cell_w, rows * cell_h), (20, 22, 26))
+    draw = ImageDraw.Draw(canvas)
+
+    for idx, (shot, img_path) in enumerate(shot_keyframes):
+        r, c = divmod(idx, cols)
+        x0 = c * cell_w + pad
+        y0 = r * cell_h + pad
+        label = f"{shot.id} [{shot.framing}] {shot.audio_mode[:8]}"
+        draw.text((x0, y0), label, fill=(230, 234, 240))
+        with Image.open(img_path) as im:
+            thumb = im.convert("RGB").resize((thumb_width, thumb_height), Image.Resampling.LANCZOS)
+            canvas.paste(thumb, (x0, y0 + header_h))
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(dest, format="PNG")
+    return dest
+
+
+def synthesize_single_shot_keyframe(
+    shot: ShotSpec,
+    spec: HydraEpisodeSpec,
+    cfg: HydraConfig,
+    preflight: PreflightReport,
+    client: ComfyHttpClient,
+    dest_png: Path,
+    *,
+    carry_frame_candidate: Path | None = None,
+    ocr_gate: CleanTextGate | None = None,
+    id_gate: ArcFaceIdentityGate | None = None,
+    seed_bump: int = 0,
+) -> tuple[Path, dict[str, object]]:
+    """Synthesize or validate a single shot's 9:16 opening keyframe with photometric & preflight gates."""
+    scene = spec.scenes[shot.scene_id]
+    if not scene.plate_image or not Path(scene.plate_image).exists():
+        raise RuntimeError(f"Scene {scene.id} missing plate_image prior to Stage 3 keyframe synthesis")
+
+    # 1. Check `bounded_carry` candidate first if available and no explicit re-seed was forced
+    if (
+        shot.continuity_mode == "bounded_carry"
+        and carry_frame_candidate is not None
+        and carry_frame_candidate.exists()
+        and seed_bump == 0
+    ):
+        cand_rgb = load_rgb_uint8(carry_frame_candidate)
+        plate_rgb = load_rgb_uint8(scene.plate_image)
+        drift = check_carry_photometric_drift(
+            cand_rgb,
+            plate_rgb,
+            max_luma_drift=cfg.keyframe.max_luma_drift,
+            max_yellow_drift=cfg.keyframe.max_yellow_drift,
+            max_highlight_clip_ratio=cfg.keyframe.max_highlight_clip_ratio,
+        )
+        if drift.passed:
+            dest_png.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(carry_frame_candidate, dest_png)
+            return dest_png, {
+                "source": "bounded_carry",
+                "luma_delta": drift.luma_delta,
+                "yellow_b_delta": drift.yellow_b_delta,
+            }
+        fallback_reason = drift.reason
+    else:
+        fallback_reason = ""
+
+    # 2. `fresh_anchor` synthesis via Qwen-Image-Edit-2511
+    plate_remote = client.upload_input_asset(scene.plate_image, category="plates")
+    char_refs_remote: list[tuple[CharacterSpec, str, bool]] = []
+    expected_centroids: dict[str, list[float]] = {}
+
+    for cid in shot.character_ids[:2]:
+        char = spec.characters[cid]
+        is_hidden = cid in shot.hidden_face_ids
+        _, view_path = char.resolve_view_asset(shot.framing, shot.camera_angle, hidden_face=is_hidden)
+        if not view_path or not Path(view_path).exists():
+            raise RuntimeError(f"Character {cid} has no resolved view image for shot {shot.id}")
+        remote_ref = client.upload_input_asset(view_path, category="char_views")
+        char_refs_remote.append((char, remote_ref, is_hidden))
+        if not is_hidden and char.arcface_centroid:
+            expected_centroids[cid] = char.arcface_centroid
+
+    qwen_unet = preflight.resolved_models["qwen_edit_unet"]
+    qwen_clip = preflight.resolved_models["qwen_edit_clip"]
+    qwen_vae = preflight.resolved_models["qwen_edit_vae"]
+
+    text_gate = ocr_gate or CleanTextGate(min_confidence=cfg.qa.ocr_min_confidence)
+    face_gate = id_gate or ArcFaceIdentityGate()
+
+    last_metrics: dict[str, object] = {}
+    max_attempts = cfg.keyframe.max_retries + 1
+
+    for attempt in range(max_attempts):
+        cur_seed = (shot.seed + seed_bump * 997 + attempt * 37) & 0x7FFFFFFF
+        wf = build_qwen2511_keyframe_workflow(
+            shot=shot,
+            scene=scene,
+            plate_remote=plate_remote,
+            char_refs_remote=char_refs_remote,
+            unet_name=qwen_unet,
+            clip_name=qwen_clip,
+            vae_name=qwen_vae,
+            width=cfg.render.width,
+            height=cfg.render.height,
+            steps=cfg.keyframe.steps,
+            cfg=cfg.keyframe.cfg,
+            seed=cur_seed,
+            filename_prefix=f"hydra/keyframes/{shot.id}_a{attempt}",
+        )
+        pid = client.queue_prompt(wf)
+        hist = client.wait_for_history(pid)
+        outputs = client.extract_output_files(hist)
+        if not outputs:
+            raise RuntimeError(f"ComfyUI returned no keyframe image for {shot.id}")
+        client.download_output(outputs[0], dest_png)
+
+        rgb = load_rgb_uint8(dest_png)
+        ocr_verdict = text_gate.check_frames([rgb])
+        id_verdict = face_gate.verify_frames(
+            [rgb],
+            expected_centroids,
+            min_similarity=cfg.keyframe.min_arcface_sim,
+        )
+        last_metrics = {
+            "source": "fresh_anchor_qwen2511",
+            "attempt": attempt + 1,
+            "seed": cur_seed,
+            "carry_fallback_reason": fallback_reason,
+            "ocr_passed": ocr_verdict.passed,
+            "identity_passed": id_verdict.passed,
+            "identity_scores": id_verdict.matched_scores,
+        }
+        if ocr_verdict.passed and id_verdict.passed:
+            return dest_png, last_metrics
+
+    return dest_png, {**last_metrics, "gate_exhausted_warning": True}
+
+
+def run_stage3_keyframes(
+    spec: HydraEpisodeSpec,
+    cfg: HydraConfig,
+    preflight: PreflightReport,
+    client: ComfyHttpClient,
+    run_dir: Path,
+    manifest: RunManifest,
+    *,
+    ocr_gate: CleanTextGate | None = None,
+    id_gate: ArcFaceIdentityGate | None = None,
+) -> tuple[HydraEpisodeSpec, dict[str, Path]]:
+    """Generate verified 9:16 opening keyframes for all `fresh_anchor` shots and export Storyboard Sheet."""
+    updated = spec.model_copy(deep=True)
+    kf_dir = run_dir / "s3_keyframes"
+    kf_dir.mkdir(parents=True, exist_ok=True)
+
+    face_gate = id_gate or ArcFaceIdentityGate()
+    text_gate = ocr_gate or CleanTextGate(min_confidence=cfg.qa.ocr_min_confidence)
+
+    # Ensure human characters have ArcFace centroids computed from Stage 0 views when backend is available
+    for char in updated.characters.values():
+        if char.entity_kind == "human" and not char.arcface_centroid:
+            ref_candidates = [
+                char.views[k]
+                for k in ("closeup_front", "closeup_3q_left", "closeup_3q_right", "medium_front")
+                if k in char.views and Path(char.views[k]).exists()
+            ]
+            centroid = face_gate.compute_centroid(ref_candidates)
+            if centroid:
+                char.arcface_centroid = centroid
+
+    keyframes_by_shot: dict[str, Path] = {}
+    ordered_pairs: list[tuple[ShotSpec, Path]] = []
+
+    for shot in updated.shots:
+        dest = kf_dir / f"{shot.id}.png"
+        scene = updated.scenes[shot.scene_id]
+        digest = compute_stage_digest(
+            {
+                "shot_id": shot.id,
+                "scene_plate": scene.plate_image,
+                "chars": shot.character_ids,
+                "hidden": shot.hidden_face_ids,
+                "framing": shot.framing,
+                "angle": shot.camera_angle,
+                "action": shot.blocking_and_action,
+                "light_override": shot.lighting_override,
+                "seed": shot.seed,
+                "unet": preflight.resolved_models["qwen_edit_unet"],
+            }
+        )
+        if manifest.is_fresh("s3_keyframe", shot.id, digest) and dest.exists():
+            keyframes_by_shot[shot.id] = dest
+            ordered_pairs.append((shot, dest))
+            continue
+
+        # Note: `bounded_carry` shots also synthesize a clean anchor keyframe upfront so the Storyboard
+        # Contact Sheet is 100% complete AND Stage 4 has an instant fallback if carry photometrics drift!
+        _, metrics = synthesize_single_shot_keyframe(
+            shot,
+            updated,
+            cfg,
+            preflight,
+            client,
+            dest,
+            carry_frame_candidate=None,
+            ocr_gate=text_gate,
+            id_gate=face_gate,
+        )
+        keyframes_by_shot[shot.id] = dest
+        ordered_pairs.append((shot, dest))
+        manifest.upsert(
+            ArtifactRecord(
+                stage="s3_keyframe",
+                item_id=shot.id,
+                input_digest=digest,
+                status="ok",
+                artifact_path=str(dest),
+                artifact_sha256=sha256_file(dest),
+                metrics=metrics,
+            )
+        )
+
+    if ordered_pairs:
+        render_storyboard_contact_sheet(ordered_pairs, kf_dir / "storyboard_sheet.png")
+
+    if cfg.comfy.free_vram_on_stage_switch:
+        client.free_vram()
+    return updated, keyframes_by_shot

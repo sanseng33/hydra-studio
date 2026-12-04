@@ -1,0 +1,72 @@
+# Hydra OS-agnostic default configuration (no local drive letters or host-coupled paths)
+
+comfy:
+  url: "http://127.0.0.1:8188"
+  timeout_sec: 3600.0
+  poll_interval_sec: 2.0
+  connect_timeout_sec: 15.0
+  max_retries: 2
+  free_vram_on_stage_switch: true
+  upload_prefix: "hydra"
+
+render:
+  width: 768
+  height: 1344
+  fps: 24
+  seed_base: 2026120401
+
+timeline:
+  fps: 24
+  h3_grid_stride: 17
+  h3_grid_offset: 5
+  min_frames: 39              # 17*2 + 5 = 39 frames (1.625s minimum H3 clip)
+  max_frames: 243             # 17*14 + 5 = 243 frames (10.125s cap before auto-split)
+  default_pre_roll_sec: 0.45  # natural reaction beat before first spoken word
+  default_turn_gap_sec: 0.25  # breathing gap between consecutive dialogue turns
+  default_post_roll_sec: 0.35 # mouth-close & settle beat after final word
+  min_visual_sec: 2.0
+  audio_sample_rate: 32000
+  audio_channels: 2
+
+keyframe:
+  backend: "qwen_edit_2511"   # qwen_edit_2511 | flux_kontext
+  steps: 20
+  cfg: 2.5
+  max_carry_hops: 2
+  max_luma_drift: 12.0        # LAB |delta L| ceiling before forcing fresh_anchor
+  max_yellow_drift: 6.0       # LAB +delta b ceiling before forcing fresh_anchor
+  max_highlight_clip_ratio: 0.03
+  min_arcface_sim: 0.45
+  max_retries: 3
+
+h3:
+  prefer_distilled_omniref: true
+  steps_distilled: 8
+  steps_base: 20
+  sampler_name: "res_multistep"
+  scheduler: "simple"
+  shift_video: 12.0
+  shift_audio: 3.0
+  cfg: 1.0
+  low_vram_head_chunks: 0     # 0 = disabled on high-VRAM GPUs; set 8 or 56 on 24GB GPUs
+  nag:
+    enabled: true
+    scale: 4.5
+    alpha: 0.35
+    tau: 2.5
+
+qa:
+  min_arcface_sim: 0.42
+  ocr_sample_frames: 10
+  ocr_min_confidence: 0.55
+  max_frame_luma_jump: 26.0   # catches sudden yellow/white frame flashes
+  max_yellow_burn_ratio: 0.04
+  max_video_retries: 2
+
+master:
+  enabled: true
+  sample_rate: 48000
+  target_lufs: -14.0
+  true_peak_db: -1.5
+  bgm_duck_db: -10.0
+  export_srt: true

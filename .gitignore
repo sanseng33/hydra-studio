@@ -1,0 +1,34 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments & build artifacts
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Local configs & secrets (never commit host-specific URLs or API keys)
+configs/*.local.yaml
+configs/profiles/*.local.yaml
+.env
+.env.*
+
+# Runtime outputs & media artifacts
+runs/
+output/
+assets_cache/
+*.mp4
+*.mov
+*.wav
+*.flac
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/

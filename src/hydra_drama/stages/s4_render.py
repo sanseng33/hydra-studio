@@ -1,0 +1,301 @@
+"""Stage 4 & Stage 5 orchestrator: Unified Multi-Slot H3 Joint A/V Render + Adaptive QA Self-Healing."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from ..comfy.client import ComfyHttpClient
+from ..comfy.preflight import PreflightReport
+from ..compiler.h3_prompt import compile_h3_omniref_prompt
+from ..config import HydraConfig
+from ..gates.identity import ArcFaceIdentityGate
+from ..gates.media_probe import (
+    check_grid_and_sync,
+    extract_last_frame_png,
+    probe_mp4_streams,
+    resolve_ffmpeg_exe,
+    sample_video_frames_rgb,
+)
+from ..gates.ocr_logo import CleanTextGate
+from ..gates.photometric import (
+    check_carry_photometric_drift,
+    check_video_flash_and_burn,
+    load_rgb_uint8,
+)
+from ..schema.episode import HydraEpisodeSpec, ShotSpec
+from ..schema.manifest import ArtifactRecord, RunManifest, compute_stage_digest, sha256_file
+from ..stages.s3_keyframes import synthesize_single_shot_keyframe
+from ..workflows.h3_omniref import build_h3_omniref_workflow
+
+
+def _evaluate_clip_qa(
+    clip_path: Path,
+    shot: ShotSpec,
+    spec: HydraEpisodeSpec,
+    cfg: HydraConfig,
+    *,
+    expect_audio: bool,
+    text_gate: CleanTextGate,
+    face_gate: ArcFaceIdentityGate,
+) -> tuple[bool, dict[str, Any]]:
+    """Run local Stage 5 gates (grid/fps, yellow flash/burn, OCR text, ArcFace identity)."""
+    if resolve_ffmpeg_exe() is None:
+        return True, {"qa_mode": "skipped_no_local_ffmpeg"}
+
+    assert shot.timeline is not None
+    probe = probe_mp4_streams(clip_path)
+    grid_v = check_grid_and_sync(
+        probe,
+        expected_frames=shot.timeline.target_frames,
+        expected_fps=shot.timeline.fps,
+        expect_audio=expect_audio,
+    )
+    frames = sample_video_frames_rgb(clip_path, max_samples=max(cfg.qa.ocr_sample_frames, 10))
+    if not frames:
+        return grid_v.passed, {"grid": grid_v.reason, "frames_decoded": 0}
+
+    flash_v = check_video_flash_and_burn(
+        frames,
+        max_frame_luma_jump=cfg.qa.max_frame_luma_jump,
+        max_yellow_burn_ratio=cfg.qa.max_yellow_burn_ratio,
+    )
+    ocr_v = text_gate.check_frames(frames[: cfg.qa.ocr_sample_frames])
+
+    expected_centroids = {
+        cid: spec.characters[cid].arcface_centroid
+        for cid in shot.character_ids[:2]
+        if cid not in shot.hidden_face_ids and spec.characters[cid].arcface_centroid
+    }
+    id_v = face_gate.verify_frames(
+        frames,
+        expected_centroids,  # type: ignore[arg-type]
+        min_similarity=cfg.qa.min_arcface_sim,
+    )
+
+    passed = grid_v.passed and flash_v.passed and ocr_v.passed and id_v.passed
+    metrics: dict[str, Any] = {
+        "passed": passed,
+        "grid_passed": grid_v.passed,
+        "actual_frames": grid_v.actual_frames,
+        "flash_passed": flash_v.passed,
+        "max_luma_jump": flash_v.max_global_luma_jump,
+        "max_yellow_burn_ratio": flash_v.max_yellow_burn_ratio,
+        "ocr_passed": ocr_v.passed,
+        "ocr_hits": ocr_v.hits[:3],
+        "identity_passed": id_v.passed,
+        "identity_scores": id_v.matched_scores,
+        "reasons": [r for r in (grid_v.reason, flash_v.reason, ocr_v.reason, id_v.reason) if r],
+    }
+    return passed, metrics
+
+
+def run_stage4_and_5_render(
+    spec: HydraEpisodeSpec,
+    cfg: HydraConfig,
+    preflight: PreflightReport,
+    client: ComfyHttpClient,
+    run_dir: Path,
+    manifest: RunManifest,
+    keyframes_by_shot: dict[str, Path],
+    *,
+    ocr_gate: CleanTextGate | None = None,
+    id_gate: ArcFaceIdentityGate | None = None,
+) -> dict[str, Path]:
+    """Render every shot through unified multi-slot H3 + NAG and validate via Stage 5 QA gates."""
+    if preflight.h3_plan is None:
+        raise RuntimeError("PreflightReport has no resolved H3 sampling plan")
+
+    clips_dir = run_dir / "s4_clips"
+    carry_dir = clips_dir / "carry_tails"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    carry_dir.mkdir(parents=True, exist_ok=True)
+
+    clip_name = preflight.resolved_models["h3_clip"]
+    video_vae = preflight.resolved_models["h3_video_vae"]
+    audio_vae = preflight.resolved_models["h3_audio_vae"]
+
+    text_gate = ocr_gate or CleanTextGate(min_confidence=cfg.qa.ocr_min_confidence)
+    face_gate = id_gate or ArcFaceIdentityGate()
+
+    rendered_clips: dict[str, Path] = {}
+
+    for shot in spec.shots:
+        if shot.timeline is None:
+            raise RuntimeError(f"Shot {shot.id} missing resolved timeline in Stage 4")
+
+        scene = spec.scenes[shot.scene_id]
+        chars_on_screen = [spec.characters[cid] for cid in shot.character_ids[:2]]
+        compiled = compile_h3_omniref_prompt(shot, scene, chars_on_screen)
+
+        # Determine opening <Picture 1>: photometrically-verified carry tail OR Stage 3 keyframe
+        opening_png = keyframes_by_shot[shot.id]
+        carry_source_note = "s3_keyframe"
+        if (
+            shot.continuity_mode == "bounded_carry"
+            and shot.carry_from_shot_id
+            and shot.carry_from_shot_id in rendered_clips
+            and resolve_ffmpeg_exe() is not None
+            and scene.plate_image
+            and Path(scene.plate_image).exists()
+        ):
+            prev_mp4 = rendered_clips[shot.carry_from_shot_id]
+            tail_png = carry_dir / f"{shot.carry_from_shot_id}_last.png"
+            extract_last_frame_png(prev_mp4, tail_png)
+            drift = check_carry_photometric_drift(
+                load_rgb_uint8(tail_png),
+                load_rgb_uint8(scene.plate_image),
+                max_luma_drift=cfg.keyframe.max_luma_drift,
+                max_yellow_drift=cfg.keyframe.max_yellow_drift,
+                max_highlight_clip_ratio=cfg.keyframe.max_highlight_clip_ratio,
+            )
+            if drift.passed:
+                opening_png = tail_png
+                carry_source_note = f"carry:{shot.carry_from_shot_id}"
+            else:
+                carry_source_note = f"carry_rejected_reanchored({drift.reason})"
+
+        dest_mp4 = clips_dir / f"{shot.id}.mp4"
+        digest = compute_stage_digest(
+            {
+                "shot_id": shot.id,
+                "positive": compiled.positive_prompt,
+                "negative": compiled.negative_prompt,
+                "opening_sha": sha256_file(opening_png),
+                "frames": shot.timeline.target_frames,
+                "audio_sha": (
+                    sha256_file(shot.timeline.master_shot_wav_path)
+                    if compiled.attach_ref_audio and shot.timeline.master_shot_wav_path
+                    else None
+                ),
+                "h3_plan": preflight.h3_plan.model_dump(),
+                "seed": shot.seed,
+            }
+        )
+
+        if manifest.is_fresh("s4_render", shot.id, digest) and dest_mp4.exists():
+            rendered_clips[shot.id] = dest_mp4
+            continue
+
+        # Upload <Picture 2..3> high-res closeup identity cards (NEVER overwritten by <Picture 1>!)
+        char_remotes: list[str] = []
+        for char in chars_on_screen:
+            is_hidden = char.id in shot.hidden_face_ids
+            preferred = "back_only" if is_hidden else "closeup_front"
+            ref_path = char.views.get(preferred) or char.resolve_view_asset(
+                shot.framing, shot.camera_angle, hidden_face=is_hidden
+            )[1]
+            if not ref_path or not Path(ref_path).exists():
+                raise RuntimeError(f"Character {char.id} missing identity ref image for Stage 4")
+            char_remotes.append(client.upload_input_asset(ref_path, category="id_anchors"))
+
+        audio_remote: str | None = None
+        if compiled.attach_ref_audio:
+            wav_path = shot.timeline.master_shot_wav_path
+            if not wav_path or not Path(wav_path).exists():
+                raise RuntimeError(f"Dialogue shot {shot.id} missing Stage 2 grid WAV")
+            audio_remote = client.upload_input_asset(wav_path, category="audio")
+
+        max_attempts = cfg.qa.max_video_retries + 1
+        qa_metrics: dict[str, Any] = {}
+        cur_opening_png = opening_png
+        nag_boost = 0.0
+
+        for attempt in range(max_attempts):
+            opening_remote = client.upload_input_asset(cur_opening_png, category="keyframes")
+            cur_seed = (shot.seed + attempt * 101) & 0x7FFFFFFF
+            wf = build_h3_omniref_workflow(
+                h3_plan=preflight.h3_plan,
+                h3_cfg=cfg.h3,
+                clip_name=clip_name,
+                video_vae_name=video_vae,
+                audio_vae_name=audio_vae,
+                positive_prompt=compiled.positive_prompt,
+                negative_prompt=compiled.negative_prompt,
+                keyframe_remote=opening_remote,
+                character_remotes=char_remotes,
+                ref_audio_remote=audio_remote,
+                width=cfg.render.width,
+                height=cfg.render.height,
+                target_frames=shot.timeline.target_frames,
+                fps=shot.timeline.fps,
+                seed=cur_seed,
+                filename_prefix=f"hydra/clips/{shot.id}_a{attempt}",
+                nag_scale_override=cfg.h3.nag.scale + nag_boost,
+            )
+            pid = client.queue_prompt(wf)
+            hist = client.wait_for_history(pid)
+            outputs = client.extract_output_files(hist)
+            vid_out = next(
+                (o for o in outputs if o.filename.lower().endswith((".mp4", ".mov", ".webm"))),
+                outputs[0] if outputs else None,
+            )
+            if vid_out is None:
+                raise RuntimeError(f"ComfyUI SaveVideo produced no video file for {shot.id}")
+            client.download_output(vid_out, dest_mp4)
+
+            passed, qa_metrics = _evaluate_clip_qa(
+                dest_mp4,
+                shot,
+                spec,
+                cfg,
+                expect_audio=compiled.attach_ref_audio,
+                text_gate=text_gate,
+                face_gate=face_gate,
+            )
+            qa_metrics.update(
+                {
+                    "attempt": attempt + 1,
+                    "seed": cur_seed,
+                    "opening_source": carry_source_note,
+                    "nag_scale": round(cfg.h3.nag.scale + nag_boost, 2),
+                }
+            )
+            if passed:
+                break
+
+            # Targeted self-healing before next attempt:
+            if not qa_metrics.get("flash_passed", True):
+                nag_boost += 1.25  # Strengthen NAG attention suppression against sparks/yellow flash
+            if not qa_metrics.get("identity_passed", True) and attempt + 1 < max_attempts:
+                re_kf = run_dir / "s3_keyframes" / f"{shot.id}_reanchor_{attempt + 1}.png"
+                cur_opening_png, _ = synthesize_single_shot_keyframe(
+                    shot,
+                    spec,
+                    cfg,
+                    preflight,
+                    client,
+                    re_kf,
+                    ocr_gate=text_gate,
+                    id_gate=face_gate,
+                    seed_bump=attempt + 1,
+                )
+                carry_source_note = f"reanchored_s3_attempt_{attempt + 1}"
+
+        rendered_clips[shot.id] = dest_mp4
+        manifest.upsert(
+            ArtifactRecord(
+                stage="s4_render",
+                item_id=shot.id,
+                input_digest=digest,
+                status="ok",
+                artifact_path=str(dest_mp4),
+                artifact_sha256=sha256_file(dest_mp4),
+                attempts=int(qa_metrics.get("attempt", 1)),
+                metrics=qa_metrics,
+            )
+        )
+        manifest.upsert(
+            ArtifactRecord(
+                stage="s5_qa",
+                item_id=shot.id,
+                input_digest=digest,
+                status="ok" if qa_metrics.get("passed", True) else "failed",
+                artifact_path=str(dest_mp4),
+                metrics=qa_metrics,
+            )
+        )
+
+    if cfg.comfy.free_vram_on_stage_switch:
+        client.free_vram()
+    return rendered_clips

@@ -1,0 +1,17 @@
+# Example override profile for any cloud Linux GPU pod (RunPod / AutoDL / Vast / H100 / A100 / 4090 / 5090)
+# Usage: uv run hydra -c configs/profiles/cloud_gpu.example.yaml preflight
+
+comfy:
+  url: "https://your-pod-8188.proxy.runpod.net"
+  timeout_sec: 1800.0
+  free_vram_on_stage_switch: false   # keep models resident when VRAM >= 48GB
+
+h3:
+  prefer_distilled_omniref: true
+  steps_distilled: 8
+  low_vram_head_chunks: 0            # full attention speed on >=48GB VRAM
+  nag:
+    enabled: true
+    scale: 4.5
+    alpha: 0.35
+    tau: 2.5
