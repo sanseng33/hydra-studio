@@ -19,7 +19,14 @@ from hydra_drama.config import HydraConfig
 from hydra_drama.pipeline import run_episode_pipeline
 
 
-def _make_valid_mp4_bytes(tmp_dir: Path, frames: int, *, with_audio: bool, idx: int) -> bytes:
+def _make_valid_mp4_bytes(
+    tmp_dir: Path,
+    frames: int,
+    *,
+    with_audio: bool,
+    idx: int,
+    audio_wav_path: Path | None = None,
+) -> bytes:
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
     out = tmp_dir / f"mock_clip_{idx}.mp4"
     dur = frames / 24.0
@@ -35,7 +42,10 @@ def _make_valid_mp4_bytes(tmp_dir: Path, frames: int, *, with_audio: bool, idx: 
         f"color=c=0x2c3444:s=96x168:r=24:d={dur:.6f}",
     ]
     if with_audio:
-        cmd += ["-f", "lavfi", "-i", f"anullsrc=r=32000:cl=stereo:d={dur:.6f}"]
+        if audio_wav_path and audio_wav_path.exists():
+            cmd += ["-i", str(audio_wav_path)]
+        else:
+            cmd += ["-f", "lavfi", "-i", f"anullsrc=r=32000:cl=stereo:d={dur:.6f}"]
     cmd += ["-frames:v", str(frames), "-c:v", "libx264", "-pix_fmt", "yuv420p"]
     if with_audio:
         cmd += ["-c:a", "aac", "-shortest"]
@@ -183,6 +193,7 @@ def test_full_m1_to_m5_pipeline_execution_and_manifest_resume(tmp_path: Path) ->
         "EmptySD3LatentImage": {},
         "KSampler": {},
         "MiniMaxH3ReferenceToVideo": {},
+        "MiniMaxH3AddGuide": {},
         "MiniMaxH3SigmaShift": {},
         "NAGuidance": {},
         "LoadImage": {},
@@ -227,8 +238,15 @@ def test_full_m1_to_m5_pipeline_execution_and_manifest_resume(tmp_path: Path) ->
                     r2v = next((v for v in wf.values() if v.get("class_type") == "MiniMaxH3ReferenceToVideo"), {})
                     n_frames = int((r2v.get("inputs") or {}).get("length") or 56)
                     has_aud = "ref_audios.ref_audio_0" in (r2v.get("inputs") or {})
+                    prefix = str((node.get("inputs") or {}).get("filename_prefix") or "")
+                    shot_stem = prefix.rsplit("/", 1)[-1].split("_a", 1)[0]
+                    grid_wav = run_dir / "s2_speech" / f"{shot_stem}_grid.wav"
                     mp4_by_filename[fname] = _make_valid_mp4_bytes(
-                        tmp_path, n_frames, with_audio=has_aud, idx=len(queued_graphs)
+                        tmp_path,
+                        n_frames,
+                        with_audio=has_aud,
+                        idx=len(queued_graphs),
+                        audio_wav_path=grid_wav if has_aud else None,
                     )
                     outputs[nid] = {"videos": [{"filename": fname, "subfolder": "", "type": "output"}]}
             prompt_history[pid] = {"status": {"status_str": "success", "completed": True}, "outputs": outputs}

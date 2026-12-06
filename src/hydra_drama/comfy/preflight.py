@@ -30,6 +30,7 @@ REQUIRED_STAGE_NODES: dict[str, tuple[str, ...]] = {
     ),
     "stage4_h3": (
         "MiniMaxH3ReferenceToVideo",
+        "MiniMaxH3AddGuide",
         "MiniMaxH3SigmaShift",
         "LoadImage",
         "LoadAudio",
@@ -147,7 +148,7 @@ def resolve_h3_sampling_plan(
             "Run `hydra models bootstrap-script` to provision the GPU host."
         )
 
-    if turbo_lora:
+    if h3_cfg.use_turbo_lora and turbo_lora:
         notes.append(
             f"FastH3-OmniRef distilled checkpoint absent; pairing base UNet `{chosen_base}` "
             f"with 8-step Turbo LoRA `{turbo_lora}`."
@@ -163,10 +164,15 @@ def resolve_h3_sampling_plan(
             notes=notes,
         )
 
-    notes.append(
-        f"Anti-flash guard triggered: `{chosen_base}` is un-distilled and no 8-step Turbo LoRA is "
-        f"installed. Refusing 8-step under-sampling and switching safely to {h3_cfg.steps_base} steps."
-    )
+    if not h3_cfg.use_turbo_lora:
+        notes.append(
+            f"Full-quality unpruned base mode enabled: running `{chosen_base}` at {h3_cfg.steps_base} steps (no Turbo LoRA)."
+        )
+    else:
+        notes.append(
+            f"Anti-flash guard triggered: `{chosen_base}` is un-distilled and no 8-step Turbo LoRA is "
+            f"installed. Refusing 8-step under-sampling and switching safely to {h3_cfg.steps_base} steps."
+        )
     return ResolvedH3SamplingPlan(
         mode="base_20step_safe_fallback",
         unet_name=chosen_base,

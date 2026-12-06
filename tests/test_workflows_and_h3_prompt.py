@@ -105,7 +105,11 @@ def test_h3_prompt_and_graph_across_dialogue_and_offscreen_vo() -> None:
     assert "<Subject 2>（吴耐）" in comp_dlg.positive_prompt
     assert "<Picture 3>" in comp_dlg.positive_prompt
     assert "<Audio 1>: fully_copy" in comp_dlg.positive_prompt
-    assert "是你扔的" not in comp_dlg.positive_prompt  # Withheld so H3 cannot paint Hanzi subtitles!
+    # Must wrap spoken lines in MiniMax's dedicated <d>...</d> speech tokens and omit meta-jargon!
+    assert "<d>[Chinese] 是你扔的？</d>" in comp_dlg.positive_prompt
+    assert "<d>[Chinese] 接着。</d>" in comp_dlg.positive_prompt
+    assert "首帧" not in comp_dlg.positive_prompt
+    assert "一镜到底" not in comp_dlg.positive_prompt
     assert "自然柔和的现场光" not in comp_dlg.positive_prompt
 
     wf_dlg = build_h3_omniref_workflow(
@@ -126,18 +130,22 @@ def test_h3_prompt_and_graph_across_dialogue_and_offscreen_vo() -> None:
         seed=202,
         filename_prefix="hydra/clips/s1-6",
     )
-    # Verify SigmaShift + NAGuidance + 3 Picture slots + Audio slot + NO MiniMaxH3AddGuide
+    # Verify SigmaShift + NAGuidance + 3 Picture slots + Timeline AddGuide(frame_idx=0, image+audio)
     assert wf_dlg["102"]["class_type"] == "MiniMaxH3SigmaShift"
     assert wf_dlg["102"]["inputs"]["shift_video"] == 12.0
     assert wf_dlg["104"]["class_type"] == "NAGuidance"
+    assert wf_dlg["118"]["class_type"] == "MiniMaxH3AddGuide"
+    assert wf_dlg["118"]["inputs"]["frame_idx"] == 0
+    assert wf_dlg["118"]["inputs"]["image"] == ["110", 0]
+    assert wf_dlg["118"]["inputs"]["audio"] == ["115", 0]
     assert wf_dlg["122"]["class_type"] == "CFGGuider"
+    assert wf_dlg["122"]["inputs"]["positive"] == ["118", 0]
     r2v_in = wf_dlg["120"]["inputs"]
     assert "ref_images.ref_image_0" in r2v_in
     assert "ref_images.ref_image_1" in r2v_in
     assert "ref_images.ref_image_2" in r2v_in
     assert "ref_audios.ref_audio_0" in r2v_in
     assert "audio" in wf_dlg["129"]["inputs"]
-    assert all(n["class_type"] != "MiniMaxH3AddGuide" for n in wf_dlg.values())
 
     # Case B: Off-screen VO shot -> NO <d>, NO LoadAudio, NO VAEDecodeAudio!
     vo_shot = solve_shot_timeline(
@@ -185,5 +193,7 @@ def test_h3_prompt_and_graph_across_dialogue_and_offscreen_vo() -> None:
         filename_prefix="hydra/clips/s1-7",
     )
     assert "ref_audios.ref_audio_0" not in wf_vo["120"]["inputs"]
+    assert wf_vo["118"]["class_type"] == "MiniMaxH3AddGuide"
+    assert "audio" not in wf_vo["118"]["inputs"]
     assert "128" not in wf_vo
     assert "audio" not in wf_vo["129"]["inputs"]

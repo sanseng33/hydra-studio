@@ -11,6 +11,8 @@ from ..compiler.h3_prompt import compile_h3_omniref_prompt
 from ..config import HydraConfig
 from ..gates.identity import ArcFaceIdentityGate
 from ..gates.media_probe import (
+    AudioEnvelopeVerdict,
+    check_audio_envelope_sync,
     check_grid_and_sync,
     extract_last_frame_png,
     probe_mp4_streams,
@@ -51,9 +53,21 @@ def _evaluate_clip_qa(
         expected_fps=shot.timeline.fps,
         expect_audio=expect_audio,
     )
+    audio_env_v = AudioEnvelopeVerdict(passed=True, correlation=1.0, silent_leak_ratio=0.0)
+    if (
+        expect_audio
+        and shot.timeline.master_shot_wav_path
+        and Path(shot.timeline.master_shot_wav_path).exists()
+    ):
+        audio_env_v = check_audio_envelope_sync(clip_path, shot.timeline.master_shot_wav_path)
+
     frames = sample_video_frames_rgb(clip_path, max_samples=max(cfg.qa.ocr_sample_frames, 10))
     if not frames:
-        return grid_v.passed, {"grid": grid_v.reason, "frames_decoded": 0}
+        return grid_v.passed and audio_env_v.passed, {
+            "grid": grid_v.reason,
+            "audio_sync": audio_env_v.reason,
+            "frames_decoded": 0,
+        }
 
     flash_v = check_video_flash_and_burn(
         frames,
@@ -73,11 +87,20 @@ def _evaluate_clip_qa(
         min_similarity=cfg.qa.min_arcface_sim,
     )
 
-    passed = grid_v.passed and flash_v.passed and ocr_v.passed and id_v.passed
+    passed = (
+        grid_v.passed
+        and audio_env_v.passed
+        and flash_v.passed
+        and ocr_v.passed
+        and id_v.passed
+    )
     metrics: dict[str, Any] = {
         "passed": passed,
         "grid_passed": grid_v.passed,
         "actual_frames": grid_v.actual_frames,
+        "audio_sync_passed": audio_env_v.passed,
+        "audio_env_corr": audio_env_v.correlation,
+        "silent_leak_ratio": audio_env_v.silent_leak_ratio,
         "flash_passed": flash_v.passed,
         "max_luma_jump": flash_v.max_global_luma_jump,
         "max_yellow_burn_ratio": flash_v.max_yellow_burn_ratio,
@@ -85,7 +108,17 @@ def _evaluate_clip_qa(
         "ocr_hits": ocr_v.hits[:3],
         "identity_passed": id_v.passed,
         "identity_scores": id_v.matched_scores,
-        "reasons": [r for r in (grid_v.reason, flash_v.reason, ocr_v.reason, id_v.reason) if r],
+        "reasons": [
+            r
+            for r in (
+                grid_v.reason,
+                audio_env_v.reason,
+                flash_v.reason,
+                ocr_v.reason,
+                id_v.reason,
+            )
+            if r
+        ],
     }
     return passed, metrics
 
@@ -176,15 +209,58 @@ def run_stage4_and_5_render(
         if manifest.is_fresh("s4_render", shot.id, digest) and dest_mp4.exists():
             rendered_clips[shot.id] = dest_mp4
             continue
+        if dest_mp4.exists() and dest_mp4.stat().st_size > 0:
+            passed_existing, existing_metrics = _evaluate_clip_qa(
+                dest_mp4,
+                shot,
+                spec,
+                cfg,
+                expect_audio=compiled.attach_ref_audio,
+                text_gate=text_gate,
+                face_gate=face_gate,
+            )
+            if passed_existing:
+                existing_metrics.update(
+                    {
+                        "attempt": 1,
+                        "seed": shot.seed,
+                        "opening_source": carry_source_note,
+                        "nag_scale": round(cfg.h3.nag.scale, 2),
+                    }
+                )
+                rendered_clips[shot.id] = dest_mp4
+                manifest.upsert(
+                    ArtifactRecord(
+                        stage="s4_render",
+                        item_id=shot.id,
+                        input_digest=digest,
+                        status="ok",
+                        artifact_path=str(dest_mp4),
+                        artifact_sha256=sha256_file(dest_mp4),
+                        attempts=1,
+                        metrics=existing_metrics,
+                    )
+                )
+                manifest.upsert(
+                    ArtifactRecord(
+                        stage="s5_qa",
+                        item_id=shot.id,
+                        input_digest=digest,
+                        status="ok",
+                        artifact_path=str(dest_mp4),
+                        metrics=existing_metrics,
+                    )
+                )
+                manifest.save(run_dir / "run_manifest.json")
+                continue
 
-        # Upload <Picture 2..3> high-res closeup identity cards (NEVER overwritten by <Picture 1>!)
+        # Upload <Picture 2..3> angle-matched identity cards (NEVER overwritten by <Picture 1>!)
         char_remotes: list[str] = []
         for char in chars_on_screen:
             is_hidden = char.id in shot.hidden_face_ids
-            preferred = "back_only" if is_hidden else "closeup_front"
-            ref_path = char.views.get(preferred) or char.resolve_view_asset(
+            ref_path = char.resolve_view_asset(
                 shot.framing, shot.camera_angle, hidden_face=is_hidden
-            )[1]
+            )[1] or char.views.get("back_only" if is_hidden else "closeup_front")
             if not ref_path or not Path(ref_path).exists():
                 raise RuntimeError(f"Character {char.id} missing identity ref image for Stage 4")
             char_remotes.append(client.upload_input_asset(ref_path, category="id_anchors"))
@@ -295,6 +371,7 @@ def run_stage4_and_5_render(
                 metrics=qa_metrics,
             )
         )
+        manifest.save(run_dir / "run_manifest.json")
 
     if cfg.comfy.free_vram_on_stage_switch:
         client.free_vram()

@@ -1,0 +1,32 @@
+# High-Fidelity Colab A100 Profile: Full Unpruned MiniMax-H3 Ref2VA (20 Steps) + Qwen-Image-Edit-2511
+# Uses full unpruned `minimax_h3_ref2va_int8_convrot.safetensors` on local NVMe (not pruned, not 8-step distilled)
+
+comfy:
+  timeout_sec: 3600.0
+  poll_interval_sec: 2.5
+  max_retries: 4
+  free_vram_on_stage_switch: false  # Stage 0 & 3 cached; keep 32B H3 resident across shots!
+
+render:
+  width: 768
+  height: 1344
+  fps: 24
+  seed_base: 2026120501
+
+h3:
+  prefer_distilled_omniref: false
+  use_turbo_lora: false             # Pure 20-step full unpruned Ref2VA base model (zero LoRA degradation)
+  unet_override: "minimax_h3_ref2va_int8_convrot.safetensors"  # Full UNPRUNED 32B Ref2VA model
+  steps_base: 20
+  render_width: 544                 # 9:16 vertical cinema frame with safe A100-40GB VRAM headroom for 32B unpruned + NAG
+  render_height: 960
+  sampler_name: "res_multistep"
+  scheduler: "beta"                 # Official Comfy-Org H3 recommendation for multi-ref identity fidelity
+  shift_video: 12.0
+  shift_audio: 3.0
+  low_vram_head_chunks: 0
+  nag:
+    enabled: true
+    scale: 4.8
+    alpha: 0.35
+    tau: 2.5

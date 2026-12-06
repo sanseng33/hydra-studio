@@ -256,6 +256,7 @@ def run_stage3_keyframes(
                 metrics=metrics,
             )
         )
+        manifest.save(run_dir / "run_manifest.json")
 
     if ordered_pairs:
         render_storyboard_contact_sheet(ordered_pairs, kf_dir / "storyboard_sheet.png")

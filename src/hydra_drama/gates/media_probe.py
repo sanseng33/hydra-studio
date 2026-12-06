@@ -32,6 +32,14 @@ class GridSyncVerdict:
     reason: str = ""
 
 
+@dataclass(frozen=True)
+class AudioEnvelopeVerdict:
+    passed: bool
+    correlation: float
+    silent_leak_ratio: float
+    reason: str = ""
+
+
 def resolve_ffmpeg_exe() -> str | None:
     env_bin = os.environ.get("HYDRA_FFMPEG_BIN")
     if env_bin and Path(env_bin).exists():
@@ -211,3 +219,82 @@ def extract_last_frame_png(video_path: str | Path, dest_png: str | Path) -> Path
     out.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(frames[-1]).save(out, format="PNG")
     return out
+
+
+def _decode_audio_mono_16k(media_path: str | Path) -> np.ndarray:
+    ffmpeg = resolve_ffmpeg_exe()
+    if not ffmpeg:
+        return np.zeros(0, dtype=np.float32)
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-v",
+            "error",
+            "-i",
+            str(media_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "f32le",
+            "-",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return np.zeros(0, dtype=np.float32)
+    return np.frombuffer(proc.stdout, dtype=np.float32)
+
+
+def _rms_envelope_40hz(pcm_16k: np.ndarray) -> np.ndarray:
+    hop = 400  # 25ms @ 16kHz = MiniMax H3 40Hz audio latent rate
+    n_bins = len(pcm_16k) // hop
+    if n_bins <= 0:
+        return np.zeros(0, dtype=np.float32)
+    blocks = pcm_16k[: n_bins * hop].reshape(n_bins, hop)
+    return np.sqrt((blocks * blocks).mean(axis=1)).astype(np.float32)
+
+
+def check_audio_envelope_sync(
+    video_path: str | Path,
+    reference_wav_path: str | Path,
+    *,
+    min_correlation: float = 0.45,
+    max_silent_leak_ratio: float = 0.25,
+) -> AudioEnvelopeVerdict:
+    """Verify rendered MP4 speech envelope matches Stage 2 `grid.wav` (catches unscripted H3 babble)."""
+    vid_env = _rms_envelope_40hz(_decode_audio_mono_16k(video_path))
+    ref_env = _rms_envelope_40hz(_decode_audio_mono_16k(reference_wav_path))
+    n = min(len(vid_env), len(ref_env))
+    if n < 6 or float(ref_env[:n].std()) < 1e-4:
+        return AudioEnvelopeVerdict(passed=True, correlation=1.0, silent_leak_ratio=0.0)
+
+    v = vid_env[:n]
+    r = ref_env[:n]
+    if float(v.std()) < 1e-5:
+        return AudioEnvelopeVerdict(
+            passed=False,
+            correlation=0.0,
+            silent_leak_ratio=0.0,
+            reason="rendered_audio_silent_despite_dialogue",
+        )
+
+    corr = float(np.corrcoef(v, r)[0, 1])
+    silent_mask = r < 0.005
+    leak_ratio = float((v[silent_mask] > 0.025).mean()) if bool(silent_mask.any()) else 0.0
+
+    reasons: list[str] = []
+    if corr < min_correlation:
+        reasons.append(f"audio_env_corr={corr:.3f} < {min_correlation}")
+    if leak_ratio > max_silent_leak_ratio:
+        reasons.append(f"unscripted_speech_leak={leak_ratio:.3f} > {max_silent_leak_ratio}")
+
+    return AudioEnvelopeVerdict(
+        passed=not reasons,
+        correlation=round(corr, 4),
+        silent_leak_ratio=round(leak_ratio, 4),
+        reason="; ".join(reasons),
+    )

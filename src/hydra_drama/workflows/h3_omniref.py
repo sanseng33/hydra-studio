@@ -1,12 +1,20 @@
-"""Programmatic Multi-Slot `FastH3-OmniRef` / `Ref2VA` + `SigmaShift(12,3)` + `NAGuidance` Builder.
+"""Programmatic Multi-Slot `MiniMaxH3ReferenceToVideo` + `MiniMaxH3AddGuide` + `NAGuidance` Builder.
 
-Replaces hand-edited `ref2va_i2va_audio_api.json` with a deterministic graph compiler that:
+Verified against ComfyUI's `comfy_extras/nodes_minimax_h3.py` & `comfy/ldm/minimax/model.py`:
 1. Wires `MiniMaxH3SigmaShift(shift_video=12.0, shift_audio=3.0)` on EVERY render;
 2. Applies `LoraLoaderModelOnly` automatically when `h3_plan.mode == "base_with_turbo_lora_8step"`;
 3. Injects real negative prompt suppression at CFG=1.0 via `NAGuidance` + `CFGGuider` (or `NAGCFGGuider`);
-4. Separates `<Picture 1>` (verified 9:16 shot keyframe, NO `MiniMaxH3AddGuide` freeze!) from
-   `<Picture 2..3>` (high-res character closeup anchors) so identity cards are NEVER overwritten;
-5. Detaches `LoadAudio` and `VAEDecodeAudio` cleanly on `offscreen_vo` & `ambient_silent` shots.
+4. Separates `<Picture 1>` (verified 9:16 shot keyframe) from `<Picture 2..3>` (angle-matched character
+   identity anchors) on `MiniMaxH3ReferenceToVideo`;
+5. Chains `MiniMaxH3AddGuide(frame_idx=0)` to:
+   - Anchor ONLY frame 0 (`guide_frames=1`, `VISUAL_COND_TIMESTEP=0.999`) to `<Picture 1>` at exact
+     target origin `cond_t`, preventing `<Picture 2>` studio-background cutaways while allowing free
+     motion across frames `1..N`;
+   - Anchor Stage 2's sample-exact `grid_wav` directly onto the target timeline (`cond_audio` at
+     `AUDIO_COND_TIMESTEP=1.0`, sharing the exact 3D RoPE time coordinates of the target audio/video
+     streams) so H3's speech & lip-sync are locked to the real dialogue waveform rather than merely
+     cloning voice timbre and improvising words!
+6. Detaches `LoadAudio` and `VAEDecodeAudio` cleanly on `offscreen_vo` & `ambient_silent` shots.
 """
 
 from __future__ import annotations
@@ -68,7 +76,7 @@ def build_h3_omniref_workflow(
         }
         model_tail = "101"
 
-    # Mandatory video/audio sigma flow shift (fixes un-shifted 8-step yellow flash & audio drift)
+    # Mandatory video/audio sigma flow shift
     graph["102"] = {
         "class_type": "MiniMaxH3SigmaShift",
         "inputs": {
@@ -104,8 +112,8 @@ def build_h3_omniref_workflow(
 
     # Multi-slot reference images:
     # Slot 0 (<Picture 1>) = verified 9:16 opening keyframe
-    # Slot 1 (<Picture 2>) = Character A closeup_front
-    # Slot 2 (<Picture 3>) = Character B closeup_front
+    # Slot 1 (<Picture 2>) = Character A angle-matched view
+    # Slot 2 (<Picture 3>) = Character B angle-matched view
     graph["110"] = {"class_type": "LoadImage", "inputs": {"image": keyframe_remote}}
     ref_inputs: dict[str, Any] = {
         "clip": ["105", 0],
@@ -130,19 +138,33 @@ def build_h3_omniref_workflow(
 
     graph["120"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": ref_inputs}
 
+    # Timeline & Frame-0 Anchor (`MiniMaxH3AddGuide` at `frame_idx=0`):
+    # Anchors single opening frame (`guide_frames=1`) + full timeline `cond_audio` on shared 3D RoPE time axis!
+    guide_inputs: dict[str, Any] = {
+        "positive": ["120", 0],
+        "latent": ["120", 1],
+        "vae": ["106", 0],
+        "image": ["110", 0],
+        "frame_idx": 0,
+    }
+    if ref_audio_remote is not None:
+        guide_inputs["audio_vae"] = ["107", 0]
+        guide_inputs["audio"] = ["115", 0]
+    graph["118"] = {"class_type": "MiniMaxH3AddGuide", "inputs": guide_inputs}
+
     # Explicit negative conditioning (SPARK_FX_BAN + SUBTITLE_UI_BAN + IDENTITY_DRIFT_BAN)
     graph["121"] = {
         "class_type": "CLIPTextEncode",
         "inputs": {"clip": ["105", 0], "text": negative_prompt},
     }
 
-    # Guider selection (never drops negative_prompt into a black hole!)
+    # Guider selection (connects `positive` from `118` MiniMaxH3AddGuide!)
     if h3_cfg.nag.enabled and h3_plan.nag_backend == "custom_nag_guider":
         graph["122"] = {
             "class_type": "NAGCFGGuider",
             "inputs": {
                 "model": [model_tail, 0],
-                "positive": ["120", 0],
+                "positive": ["118", 0],
                 "negative": ["121", 0],
                 "cfg": float(h3_cfg.cfg),
                 "nag_scale": eff_nag_scale,
@@ -155,7 +177,7 @@ def build_h3_omniref_workflow(
             "class_type": "CFGGuider",
             "inputs": {
                 "model": [model_tail, 0],
-                "positive": ["120", 0],
+                "positive": ["118", 0],
                 "negative": ["121", 0],
                 "cfg": float(h3_cfg.cfg),
             },

@@ -88,9 +88,11 @@ def run_stage0_assets(
                 artifact_sha256=sha256_file(dest),
             )
         )
+        manifest.save(run_dir / "run_manifest.json")
 
     # 2. Human character reference views (synthesize only views actually needed by episode shots,
-    # always starting with `closeup_front` as canonical identity anchor)
+    # always starting with `closeup_front` as canonical identity anchor, and sharing `closeup_front`
+    # across sibling wardrobe variants that share the same `character_key`!)
     needed_views_by_char: dict[str, list[ViewType]] = {}
     for shot in updated.shots:
         for cid in shot.character_ids:
@@ -106,6 +108,8 @@ def run_stage0_assets(
             if req_view not in bucket:
                 bucket.append(req_view)
 
+    anchor_remote_by_char_key: dict[str, str] = {}
+
     for c_idx, char in enumerate(updated.characters.values()):
         if char.entity_kind != "human" or char.id not in needed_views_by_char:
             continue
@@ -117,6 +121,8 @@ def run_stage0_assets(
             base_remote = client.upload_input_asset(char.legacy_ref_image, category="char_seeds")
         elif "closeup_front" in char.views and Path(char.views["closeup_front"]).exists():
             base_remote = client.upload_input_asset(char.views["closeup_front"], category="char_seeds")
+        elif char.character_key and char.character_key in anchor_remote_by_char_key:
+            base_remote = anchor_remote_by_char_key[char.character_key]
 
         for v_idx, vt in enumerate(needed_views_by_char[char.id]):
             existing = char.views.get(vt)
@@ -141,6 +147,10 @@ def run_stage0_assets(
                 char.views[vt] = str(dest)
                 if base_remote is None and vt == "closeup_front":
                     base_remote = client.upload_input_asset(dest, category="char_seeds")
+                if vt == "closeup_front" and char.character_key and char.character_key not in anchor_remote_by_char_key:
+                    anchor_remote_by_char_key[char.character_key] = base_remote or client.upload_input_asset(
+                        dest, category="char_seeds"
+                    )
                 continue
 
             wf = build_character_view_workflow(
@@ -165,9 +175,12 @@ def run_stage0_assets(
             client.download_output(outputs[0], dest)
             char.views[vt] = str(dest)
 
-            # Anchor subsequent angles to the newly synthesized closeup_front if no prior seed existed
             if base_remote is None and vt == "closeup_front":
                 base_remote = client.upload_input_asset(dest, category="char_seeds")
+            if vt == "closeup_front" and char.character_key and char.character_key not in anchor_remote_by_char_key:
+                anchor_remote_by_char_key[char.character_key] = base_remote or client.upload_input_asset(
+                    dest, category="char_seeds"
+                )
 
             manifest.upsert(
                 ArtifactRecord(
@@ -179,7 +192,8 @@ def run_stage0_assets(
                     artifact_sha256=sha256_file(dest),
                 )
             )
+            manifest.save(run_dir / "run_manifest.json")
 
-    if cfg.comfy.free_vram_on_stage_switch:
+    if cfg.comfy.free_vram_on_stage_switch and preflight.tts_backend == "comfy_t8":
         client.free_vram()
     return updated

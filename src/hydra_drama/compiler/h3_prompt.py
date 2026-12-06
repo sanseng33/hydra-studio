@@ -1,8 +1,12 @@
-"""MiniMax H3 Official 6-Section `<Subject N>` + `<Picture M>` + `<Audio 1>` Prompt Compiler.
+"""MiniMax H3 Official Multi-Modal `<Subject N>` + `<Picture M>` + `<Audio 1>` + `<d>` Compiler.
 
-Enforces:
-- Multi-slot separation: `<Picture 1>` = 9:16 scene keyframe, `<Picture 2..3>` = character identity closeups;
-- Exact millisecond-aligned `[start..end]s` `<d>[Chinese] ...</d>` windows solved in Stage 2;
+Follows Comfy-Org / MiniMax H3 official prompt structure (`subject_definitions`, `retention_analysis`,
+`detailed_description`, `overall_soundscape`, `non_diegetic_music`) and tokenizer contract
+(`MINIMAX_EXTRA_TOKENS = {"<d>": 151669, "</d>": 151670}`):
+- Multi-slot separation: `<Picture 1>` = 9:16 opening keyframe, `<Picture 2..3>` = character identity refs;
+- Explicit `<d>...</d>` special speech tokens at exact Stage 2 `[start..end]s` windows so H3's joint
+  audio-video DiT speaks ONLY the scripted lines (never reading visual/camera descriptions aloud!);
+- Zero Chinese camera/pipeline meta-jargon (`首帧`, `一镜到底`, etc.) in prompt text;
 - Zero `<d>` speech tags and explicit closed-mouth acting on `offscreen_vo` & `ambient_silent` shots;
 - Zero negated ban words in positive prompt (all bans live strictly in `negative_prompt` via NAG).
 """
@@ -32,10 +36,10 @@ def _language_tag_for_line(text: str) -> str:
 
 
 def _sanitize_spoken_line_for_d_tag(text: str) -> str:
-    # Remove quotes, ellipses, and dashes inside <d> that trigger H3's burned-in subtitle prior
+    # Strip typographic quotation marks & decorative dashes while keeping clean spoken phrasing inside <d>...</d>
     cleaned = text.replace("“", "").replace("”", "").replace('"', "").replace("「", "").replace("」", "")
-    cleaned = cleaned.replace("……", "").replace("...", "").replace("——", "，").replace("--", ", ")
-    return cleaned.strip(" ，。！？!?")
+    cleaned = cleaned.replace("……", "，").replace("...", ", ").replace("——", "，").replace("--", ", ")
+    return cleaned.strip()
 
 
 def compile_h3_omniref_prompt(
@@ -43,7 +47,7 @@ def compile_h3_omniref_prompt(
     scene: SceneSpec,
     characters_on_screen: list[CharacterSpec],
     *,
-    include_verbatim_d_tag: bool = False,
+    include_verbatim_d_tag: bool = True,
 ) -> CompiledH3Prompt:
     """Compile positive & negative prompts and audio-attachment decision for `MiniMaxH3ReferenceToVideo`."""
     if shot.timeline is None:
@@ -53,63 +57,57 @@ def compile_h3_omniref_prompt(
     attach_audio = mode in ("onscreen_dialogue", "alternating_dialogue")
     grid_sec = shot.timeline.grid_duration_sec
 
-    # Map up to 2 on-screen characters to <Subject 1> (<Picture 2>) and <Subject 2> (<Picture 3>)
     subject_map: dict[str, int] = {}
-    retention_clauses = ["首帧环境构图与光影基调参考<Picture 1>（retention_analysis: fully_preserved）"]
-    subject_desc_clauses: list[str] = []
+    subj_def_lines = [
+        f"<Picture 1> is the opening frame of [Shot 1] in {scene.label} ({scene.environment_anchor})."
+    ]
+    retention_lines = [
+        "<Picture 1> ([Shot 1] opening frame): fully_preserved - the shot starts directly from <Picture 1>'s exact scene background, lighting, and spatial composition, keeping this environment continuous throughout."
+    ]
 
     for idx, char in enumerate(characters_on_screen[:2], start=1):
         pic_idx = idx + 1
         subject_map[char.id] = idx
         is_hidden = char.id in shot.hidden_face_ids
-        retention_clauses.append(
-            f"<Subject {idx}>（{char.display_name}）身份特征与服装保持参考<Picture {pic_idx}>"
-            "（retention_analysis: fully_preserved）"
-        )
         app = char.appearance_description(shot.framing, hidden_face=is_hidden)
         if is_hidden:
-            subject_desc_clauses.append(
-                f"<Subject {idx}>：{app}，面部始终不入画，不露侧颜，肩背自然虚化"
+            subj_def_lines.append(
+                f"<Subject {idx}>（{char.display_name}）in <Picture {pic_idx}>：{app}，仅以背影或肩背入画，面部不朝镜头。"
             )
         else:
-            subject_desc_clauses.append(f"<Subject {idx}>：{app}")
+            subj_def_lines.append(
+                f"<Subject {idx}>（{char.display_name}）is the character in <Picture {pic_idx}>：{app}。"
+            )
+        retention_lines.append(
+            f"<Subject {idx}>（{char.display_name}，from <Picture {pic_idx}>）: identity_and_wardrobe_preserved - maintain facial identity and outfit while keeping <Picture 1>'s scene background."
+        )
 
     if attach_audio:
-        retention_clauses.append("对白语音与口型严格同步<Audio 1>: fully_copy")
+        retention_lines.append(
+            "<Audio 1>: fully_copy - synchronize vocal timbre, speech cadence, and lip movements strictly to the anchored soundtrack."
+        )
 
-    # Section 1: Retention Header
-    sec1_header = "；".join(retention_clauses) + "。"
-
-    # Section 2: Framing & Camera
     framing_label = FRAMING_CN_LABELS[shot.framing]
-    sec2_camera = (
-        f"景别与运镜：竖屏9:16，{framing_label}，{shot.camera_angle}，{shot.camera_move}，"
-        "单一连续镜头一镜到底。"
-    )
-
-    # Section 3: Canonical Scene & Lighting (never mixing contradictory canned daylight)
     light_str = scene.lighting_rig.primary_light
     if shot.lighting_override:
         light_str = f"{light_str}，{shot.lighting_override}"
-    sec3_env = f"场景与光线：{scene.environment_anchor}；{light_str}。"
 
-    # Section 4: Full Subject Appearance
-    sec4_subjects = (
-        f"人物造型锁定：{'；'.join(subject_desc_clauses)}。" if subject_desc_clauses else ""
+    visual_header = (
+        f"[Shot 1] 竖屏9:16真人实拍电影感画面，自<Picture 1>自然展开。景别为{framing_label}，"
+        f"{shot.camera_angle}，运镜采用{shot.camera_move}。场景位于{scene.environment_anchor}，{light_str}。"
     )
 
-    # Section 5: Time-Coded Action & Lip-Sync Schedule
     if attach_audio:
         onscreen_turns = [
             t
             for t in shot.dialogue_turns
             if t.delivery == "onscreen" and t.speaker_id in subject_map
         ]
-        segments: list[str] = []
+        timeline_beats: list[str] = []
         first_start = onscreen_turns[0].resolved_start_sec or 0.0
         if first_start > 0.08:
-            segments.append(
-                f"0.00s–{first_start:.2f}s：{shot.blocking_and_action}，人物先做眼神与呼吸预备反应，双唇自然闭合"
+            timeline_beats.append(
+                f"0.00s–{first_start:.2f}s：{shot.blocking_and_action}，角色双唇自然闭合，做呼吸与神态预备反应"
             )
 
         for pos, turn in enumerate(onscreen_turns):
@@ -118,48 +116,53 @@ def compile_h3_omniref_prompt(
             subj_no = subject_map[turn.speaker_id]
             lang = _language_tag_for_line(turn.text)
             line_clean = _sanitize_spoken_line_for_d_tag(turn.text)
-            emo_hint = f"以{turn.emotion}的语气" if turn.emotion else "神态自然投入地"
+            emo_hint = f"神情{turn.emotion}，" if turn.emotion else ""
 
             other_subjs = [no for cid, no in subject_map.items() if cid != turn.speaker_id]
             listener_clause = (
-                f"（同时<Subject {other_subjs[0]}>保持倾听微反应，双唇闭合）" if other_subjs else ""
+                f"（同时<Subject {other_subjs[0]}>安静倾听，双唇闭合）" if other_subjs else ""
             )
             if include_verbatim_d_tag:
-                speech_clause = f"自然发声 <d>[{lang}] {line_clean}</d>"
+                speech_clause = f"自然开口说出对白 <d>[{lang}] {line_clean}</d>"
             else:
-                # When `<Audio 1>: fully_copy` is attached via AudioVAE, withholding literal Hanzi
-                # from the visual prompt makes burned-in Chinese subtitles impossible while keeping
-                # 100% waveform-driven phonetic lip-sync.
-                speech_clause = "双唇与面部肌肉严格跟随<Audio 1>的语音波形节奏自然开口说话（lip-sync strictly to <Audio 1>）"
-            segments.append(
+                speech_clause = "跟随<Audio 1>节奏开口说话"
+            timeline_beats.append(
                 f"{st:.2f}s–{en:.2f}s：<Subject {subj_no}>{emo_hint}{speech_clause}{listener_clause}"
             )
 
             if pos + 1 < len(onscreen_turns):
                 next_st = onscreen_turns[pos + 1].resolved_start_sec or en
                 if next_st - en > 0.08:
-                    segments.append(f"{en:.2f}s–{next_st:.2f}s：短暂停顿换气，双唇微合，眼神交锋")
+                    timeline_beats.append(f"{en:.2f}s–{next_st:.2f}s：对白间隙自然换气停顿，双唇闭合")
 
         last_end = onscreen_turns[-1].resolved_end_sec or grid_sec
         if grid_sec - last_end > 0.08:
-            segments.append(
-                f"{last_end:.2f}s–{grid_sec:.2f}s：话音落下后自然收口闭唇，维持当前情绪余韵与微表情"
+            timeline_beats.append(
+                f"{last_end:.2f}s–{grid_sec:.2f}s：话音结束后双唇自然闭合，保持情绪余韵与眼神微表情"
             )
-        sec5_timeline = "动作与口型时刻表：" + "；".join(segments) + "。"
+        action_body = "；".join(timeline_beats) + "。"
+        soundscape = "清晰自然的现场同期人声对白与轻微环境底噪，无任何多余杂音或旁白念词。"
     elif mode == "offscreen_vo":
-        # Crucial fix: NO <d> speech block when line is off-screen VO!
-        sec5_timeline = (
-            f"动作演进（0.00s–{grid_sec:.2f}s）：{shot.blocking_and_action}。"
-            + ("画面内角色全程双唇自然闭合，仅以眼神与肢体微动作表演。" if subject_map else "")
+        action_body = f"0.00s–{grid_sec:.2f}s：{shot.blocking_and_action}。" + (
+            "画面内角色全程双唇自然闭合不说话，仅以眼神与微表情表演。" if subject_map else ""
         )
+        soundscape = "安静克制的室内外自然环境声，画面内无人开口说话。"
     else:
-        mouth_note = "角色双唇自然闭合，动作克制真实。" if subject_map else ""
-        sec5_timeline = f"动作演进（0.00s–{grid_sec:.2f}s）：{shot.blocking_and_action}。{mouth_note}"
+        mouth_note = "角色全程双唇自然闭合不说话，动作克制真实。" if subject_map else ""
+        action_body = f"0.00s–{grid_sec:.2f}s：{shot.blocking_and_action}。{mouth_note}"
+        soundscape = "真实克制的自然环境声效，无任何说话人声。"
 
-    # Section 6: Clean Positive Aesthetic Closure (affirmative wording only, zero negated trigger words!)
-    sec6_style = "质感要求：真人实拍电影级摄影，自然真实皮肤纹理，纯色净版织物，光影连续稳定。"
-
-    positive = f"{sec1_header}{sec2_camera}{sec3_env}{sec4_subjects}{sec5_timeline}{sec6_style}"
+    positive = (
+        "subject_definitions:\n"
+        + "\n".join(subj_def_lines)
+        + "\n\nretention_analysis:\n"
+        + "\n".join(retention_lines)
+        + "\n\ndetailed_description:\n"
+        + visual_header
+        + action_body
+        + "真人实拍自然肤质纹理，纯色净版服装面料，光影稳定连续。"
+        + f"\n\noverall_soundscape:\n{soundscape}\n\nnon_diegetic_music:\nN/A"
+    )
     return CompiledH3Prompt(
         positive_prompt=positive,
         negative_prompt=shot.compiled_negative_prompt(),

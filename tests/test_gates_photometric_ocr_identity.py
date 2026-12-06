@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
+
+import imageio_ffmpeg
 import numpy as np
 
+from hydra_drama.compiler.audio_track import write_wav_pcm16
 from hydra_drama.gates.identity import ArcFaceIdentityGate, l2_normalize
+from hydra_drama.gates.media_probe import check_audio_envelope_sync
 from hydra_drama.gates.ocr_logo import CleanTextGate
 from hydra_drama.gates.photometric import (
     check_carry_photometric_drift,
@@ -73,3 +79,52 @@ def test_arcface_gate_enforces_distinct_two_person_matching() -> None:
     assert v_ok.passed
     assert v_ok.matched_scores["c1"] > 0.99
     assert v_ok.matched_scores["c2"] > 0.99
+
+
+def test_video_flash_gate_catches_studio_background_chroma_cut() -> None:
+    # Warm golden room frames (RGB [150, 120, 75]) abruptly cutting to neutral grey backdrop ([128, 128, 130])
+    warm_frames = [np.full((64, 64, 3), [150, 120, 75], dtype=np.uint8) for _ in range(5)]
+    cut_frames = warm_frames + [np.full((64, 64, 3), [128, 128, 130], dtype=np.uint8) for _ in range(2)]
+    verdict = check_video_flash_and_burn(cut_frames)
+    assert not verdict.passed
+    assert "scene_chroma_cut_jump" in verdict.reason
+
+
+def test_audio_envelope_sync_catches_unscripted_babble(tmp_path: Path) -> None:
+    sr = 32000
+    dur = 3.0
+    t = np.linspace(0.0, dur, round(sr * dur), endpoint=False)
+    # Reference grid WAV: silent 0.0..0.6s, active speech 0.6..1.8s, silent 1.8..3.0s
+    ref_pcm = np.zeros((len(t), 2), dtype=np.float32)
+    active = (t >= 0.6) & (t < 1.8)
+    ref_pcm[active] = (0.35 * np.sin(2 * np.pi * 260.0 * t[active]))[:, None]
+    ref_wav = write_wav_pcm16(tmp_path / "ref_grid.wav", ref_pcm, sr)
+
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    good_mp4 = tmp_path / "good.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"color=c=black:s=64x64:r=24:d={dur}",
+            "-i", str(ref_wav),
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(good_mp4),
+        ],
+        check=True,
+    )
+    assert check_audio_envelope_sync(good_mp4, ref_wav).passed
+
+    # Babbling MP4: speaks continuously across 0.0..3.0s including all silent pauses!
+    babble_pcm = (0.35 * np.sin(2 * np.pi * 260.0 * t))[:, None].astype(np.float32)
+    babble_wav = write_wav_pcm16(tmp_path / "babble.wav", babble_pcm, sr)
+    bad_mp4 = tmp_path / "bad.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"color=c=black:s=64x64:r=24:d={dur}",
+            "-i", str(babble_wav),
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(bad_mp4),
+        ],
+        check=True,
+    )
+    bad_v = check_audio_envelope_sync(bad_mp4, ref_wav)
+    assert not bad_v.passed

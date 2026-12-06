@@ -74,6 +74,7 @@ class H3EngineConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     prefer_distilled_omniref: bool = True
+    use_turbo_lora: bool = True
     steps_distilled: int = Field(default=8, ge=4, le=16)
     steps_base: int = Field(default=20, ge=12, le=60)
     sampler_name: str = "res_multistep"

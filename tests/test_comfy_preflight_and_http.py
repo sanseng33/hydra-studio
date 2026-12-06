@@ -42,6 +42,7 @@ def _mock_object_info(
         "EmptySD3LatentImage": {},
         "KSampler": {},
         "MiniMaxH3ReferenceToVideo": {},
+        "MiniMaxH3AddGuide": {},
         "MiniMaxH3SigmaShift": {},
         "LoadImage": {},
         "LoadAudio": {},

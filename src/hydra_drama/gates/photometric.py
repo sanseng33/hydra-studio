@@ -100,12 +100,15 @@ def check_video_flash_and_burn(
     max_frame_luma_jump: float = 26.0,
     max_p98_spike: float = 42.0,
     max_yellow_burn_ratio: float = 0.04,
+    max_chroma_jump: float = 9.5,
 ) -> VideoFlashVerdict:
-    """Detect sudden yellow flashes, electric lightning bursts, and highlight color burn across frames."""
+    """Detect sudden yellow flashes, electric lightning bursts, reference-card cuts, and highlight burn."""
     if not frames_rgb:
         raise ValueError("frames_rgb must contain at least 1 frame")
 
     mean_lumas: list[float] = []
+    mean_as: list[float] = []
+    mean_bs: list[float] = []
     p98_lumas: list[float] = []
     yellow_ratios: list[float] = []
 
@@ -114,8 +117,11 @@ def check_video_flash_and_burn(
         sub = frame[::2, ::2]
         lab = rgb_to_cielab(sub)
         l_ch = lab[..., 0]
+        a_ch = lab[..., 1]
         b_ch = lab[..., 2]
         mean_lumas.append(float(l_ch.mean()))
+        mean_as.append(float(a_ch.mean()))
+        mean_bs.append(float(b_ch.mean()))
         p98_lumas.append(float(np.percentile(l_ch, 98.0)))
         # Bright warm/yellow burn pixels: high lightness AND strong positive yellow b*
         yellow_burn = (l_ch > 80.0) & (b_ch > 28.0)
@@ -123,15 +129,18 @@ def check_video_flash_and_burn(
 
     max_jump = 0.0
     max_spike = 0.0
+    peak_chroma_jump = 0.0
     worst_idx = 0
 
     for idx in range(1, len(frames_rgb)):
         jump = abs(mean_lumas[idx] - mean_lumas[idx - 1])
         spike = abs(p98_lumas[idx] - p98_lumas[idx - 1])
-        if jump > max_jump or spike > max_spike:
+        c_jump = float(np.hypot(mean_as[idx] - mean_as[idx - 1], mean_bs[idx] - mean_bs[idx - 1]))
+        if jump > max_jump or spike > max_spike or c_jump > peak_chroma_jump:
             worst_idx = idx
         max_jump = max(max_jump, jump)
         max_spike = max(max_spike, spike)
+        peak_chroma_jump = max(peak_chroma_jump, c_jump)
 
     peak_yellow = max(yellow_ratios)
     if peak_yellow > max_yellow_burn_ratio:
@@ -142,6 +151,8 @@ def check_video_flash_and_burn(
         reasons.append(f"frame_luma_jump={max_jump:.2f} > {max_frame_luma_jump}")
     if max_spike > max_p98_spike:
         reasons.append(f"p98_lightning_spike={max_spike:.2f} > {max_p98_spike}")
+    if peak_chroma_jump > max_chroma_jump:
+        reasons.append(f"scene_chroma_cut_jump={peak_chroma_jump:.2f} > {max_chroma_jump}")
     if peak_yellow > max_yellow_burn_ratio:
         reasons.append(f"yellow_burn_ratio={peak_yellow:.4f} > {max_yellow_burn_ratio}")
 
