@@ -58,11 +58,20 @@ def compile_keyframe_edit_instruction(
             )
 
     mouth_clause = "人物双唇自然闭合或处于开口前的预备神态，表情符合当前戏剧张力"
+    eyeline_clause = (
+        f"视线与第四面墙规则：{shot.eyeline_target}"
+        if shot.eyeline_target
+        else (
+            "视线与第四面墙规则：角色之间眼神自然交流或落向现场道具，严禁直视摄像机镜头"
+            if len(bound_characters) >= 2
+            else "视线与第四面墙规则：角色视线自然偏离镜头光轴20至30度投向画外对手或物件，严禁死盯镜头"
+        )
+    )
     joined_chars = "；".join(char_clauses)
     return (
         f"基于图1的真实房间结构、透视与环境光色温，生成竖屏9:16真人实拍短剧分镜首帧（{framing_desc}，{shot.camera_angle}）。"
         f"{joined_chars}。"
-        f"起始姿态与场面调度：{shot.blocking_and_action}。{mouth_clause}。"
+        f"起始姿态与场面调度：{shot.blocking_and_action}。{mouth_clause}。{eyeline_clause}。"
         f"人物皮肤与衣物受光必须完全匹配图1现场光线（{light_clause}），严禁保留灰底影棚生硬抠图边缘，"
         "衣物纯色无任何Logo印字，画面无任何字幕、界面文字或魔法火花光斑。"
     )

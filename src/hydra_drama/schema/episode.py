@@ -33,10 +33,17 @@ DEFAULT_IDENTITY_DRIFT_BAN = (
     "anime face, 2D illustration, 换脸, 五官畸变, 胸口印花标志"
 )
 
+DEFAULT_STIFF_GAZE_BAN = (
+    "looking directly at camera, staring into lens, breaking fourth wall, passport mugshot pose, "
+    "news anchor teleprompter stare, frozen mannequin torso, stiff talking head, "
+    "直视镜头, 死盯摄像机, 证件照站桩, 僵硬播音念稿"
+)
+
 CANONICAL_NEGATIVE_CLAUSES: tuple[str, ...] = (
     DEFAULT_SPARK_FX_BAN,
     DEFAULT_SUBTITLE_UI_BAN,
     DEFAULT_IDENTITY_DRIFT_BAN,
+    DEFAULT_STIFF_GAZE_BAN,
 )
 
 
@@ -48,6 +55,14 @@ class DialogueTurn(BaseModel):
     text: str
     delivery: Literal["onscreen", "offscreen_vo", "inner_monologue"] = "onscreen"
     emotion: str = ""
+    concurrent_action: str = Field(
+        default="",
+        description="Physical business, head/body shift, prop interaction & eye-line change performed WHILE speaking",
+    )
+    listener_reaction: str = Field(
+        default="",
+        description="Active listening micro-acting & eye-line reaction of non-speaking on-screen partner",
+    )
     voice_override: VoiceSpec | None = None
     pre_pause_sec: float | None = Field(default=None, ge=0.0)
     measured_take_sec: float | None = Field(default=None, gt=0.0)
@@ -105,8 +120,16 @@ class ShotSpec(BaseModel):
         description="On-screen human characters ordered by prominence (max 2 bound to <Subject 1..2>)",
     )
     hidden_face_ids: list[str] = Field(default_factory=list)
+    offscreen_entry_ids: list[str] = Field(
+        default_factory=list,
+        description="Characters NOT visible in opening keyframe who enter mid-shot (require <Picture 2..3> ref card)",
+    )
     blocking_and_action: str = Field(
         description="Single coherent physical action & micro-acting, free of meta labels or negated bans"
+    )
+    eyeline_target: str = Field(
+        default="",
+        description="Explicit cinema fourth-wall eye-line target (interpersonal partner gaze or 15-35 deg off-lens target)",
     )
     lighting_override: str = Field(
         default="",
@@ -128,7 +151,13 @@ class ShotSpec(BaseModel):
     )
     timeline: ResolvedTimeline | None = None
 
-    @field_validator("blocking_and_action", "lighting_override", "camera_angle", "camera_move")
+    @field_validator(
+        "blocking_and_action",
+        "eyeline_target",
+        "lighting_override",
+        "camera_angle",
+        "camera_move",
+    )
     @classmethod
     def _reject_lenticular_brackets(cls, v: str) -> str:
         if "【" in v or "】" in v:

@@ -19,26 +19,28 @@ from .keyframe_qwen2511 import FRAMING_CN_LABELS
 PHOTO_VIEW_DIRECTIVES: dict[ViewType, str] = {
     "closeup_front": (
         "Vertical 9:16 candid 35mm film casting portrait from chest and shoulders up, eye-level camera, "
-        "subject facing lens naturally, relaxed unposed expression, soft overcast side window light "
+        "head angled subtly 10-15 degrees off-axis with natural eye-line directed slightly past the lens "
+        "(strictly NOT staring into the camera barrel), relaxed candid posture, soft overcast side window light "
         "against an out-of-focus matte warm-grey plaster wall"
     ),
     "closeup_3q_left": (
         "Vertical 9:16 candid 35mm film casting portrait from chest up, three-quarter left profile "
-        "(turned 45 degrees toward camera-left), consistent jawline and nose bridge, soft directional "
-        "side window light against an out-of-focus matte plaster wall"
+        "(turned 40 degrees toward camera-left, eye-line toward off-screen left partner), consistent jawline "
+        "and nose bridge, soft directional side window light against an out-of-focus matte plaster wall"
     ),
     "closeup_3q_right": (
         "Vertical 9:16 candid 35mm film casting portrait from chest up, three-quarter right profile "
-        "(turned 45 degrees toward camera-right), consistent jawline and nose bridge, soft directional "
-        "side window light against an out-of-focus matte plaster wall"
+        "(turned 40 degrees toward camera-right, eye-line toward off-screen right partner), consistent jawline "
+        "and nose bridge, soft directional side window light against an out-of-focus matte plaster wall"
     ),
     "medium_front": (
-        "Vertical 9:16 candid 35mm film waist-up medium portrait, natural standing posture facing camera, "
-        "soft directional window light against an out-of-focus matte plaster wall"
+        "Vertical 9:16 candid 35mm film waist-up medium portrait, relaxed natural mid-scene posture with "
+        "eye-line directed 15 degrees off-camera (never staring into the lens), soft directional window light "
+        "against an out-of-focus matte plaster wall"
     ),
     "full_body": (
-        "Vertical 9:16 candid 35mm film full-body portrait from head to shoes, natural standing posture, "
-        "soft directional daylight against a neutral matte architectural wall"
+        "Vertical 9:16 candid 35mm film full-body portrait from head to shoes, relaxed natural weight-shifted "
+        "stance with off-camera eye-line, soft directional daylight against a neutral matte architectural wall"
     ),
     "back_only": (
         "Vertical 9:16 candid 35mm film rear-view portrait from behind, subject facing away from camera, "
@@ -240,10 +242,22 @@ def build_h3_image_keyframe_workflow(
                     f"preserving <Picture {idx}>'s exact facial bone structure and outfit"
                 )
         joined = "; ".join(char_clauses)
+        if shot.eyeline_target:
+            gaze_rule = f"Eye-line & fourth-wall rule: {shot.eyeline_target} (strictly NEVER looking into the camera lens)."
+        elif len(char_refs_remote) >= 2:
+            gaze_rule = (
+                "Eye-line & fourth-wall rule: the two actors engage each other or shared scene props in natural "
+                "three-quarter/profile dramatic blocking, strictly NEVER looking into or posing for the camera."
+            )
+        else:
+            gaze_rule = (
+                "Eye-line & fourth-wall rule: actor's eye-line is directed 20-35 degrees off-camera toward an "
+                "off-screen scene partner or prop, strictly NEVER staring straight into the camera lens."
+            )
         prompt = (
             f"Vertical 9:16 live-action 35mm film still in the exact location of <Picture 1> ({framing_desc}, {shot.camera_angle}). "
-            f"In <Picture 1>'s space, {joined}. Staging & natural candid posture: {shot.blocking_and_action}, "
-            f"lips naturally closed or subtly poised before speaking. "
+            f"In <Picture 1>'s space, {joined}. Candid mid-action staging: {shot.blocking_and_action}, "
+            f"lips naturally closed or subtly poised before speaking. {gaze_rule} "
             f"Relight skin and clothing physically to match <Picture 1>'s directional environment light ({light_clause}) "
             f"with authentic contact shadows and ambient occlusion where subjects touch furniture. "
             f"{ANTI_PLASTIC_SKIN_AND_CLOTH_EN}"

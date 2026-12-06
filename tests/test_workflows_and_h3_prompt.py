@@ -4,8 +4,13 @@ from hydra_drama.comfy.preflight import ResolvedH3SamplingPlan
 from hydra_drama.compiler.h3_prompt import compile_h3_omniref_prompt
 from hydra_drama.compiler.timeline import solve_shot_timeline
 from hydra_drama.config import H3EngineConfig, LatentUpscaleConfig, RealismLoraSpec, TimelineConfig
-from hydra_drama.schema.assets import CharacterSpec, LightingRig, SceneSpec
+from hydra_drama.schema.assets import CharacterSpec, LightingRig, SceneSpec, VoiceSpec
 from hydra_drama.schema.episode import DialogueTurn, ShotSpec
+from hydra_drama.stages.s2_speech import (
+    _select_edge_neural_voice,
+    resolve_dramatic_prosody,
+    split_dramatic_clauses,
+)
 from hydra_drama.workflows.h3_image_assets import (
     build_h3_image_character_view_workflow,
     build_h3_image_keyframe_workflow,
@@ -84,7 +89,7 @@ def test_h3_prompt_and_graph_across_dialogue_and_offscreen_vo() -> None:
         nag_backend="core_nag_patcher",
     )
 
-    # Case A: Two-person alternating dialogue
+    # Case A: Two-person alternating dialogue in pure Keyframe I2VA mode (no <Picture 2/3> mugshot magnet!)
     dlg_shot = solve_shot_timeline(
         ShotSpec(
             id="s1-6",
@@ -92,11 +97,26 @@ def test_h3_prompt_and_graph_across_dialogue_and_offscreen_vo() -> None:
             scene_id="sc_night",
             framing="mcu",
             character_ids=["c1", "c2"],
-            blocking_and_action="白朴握紧手机看向吴耐",
+            blocking_and_action="白朴握紧手机看向吴耐，吴耐抬手抛过钥匙",
+            eyeline_target="两人目光始终落在对方眉眼与手中钥匙上",
             seed=202,
             dialogue_turns=[
-                DialogueTurn(index=0, speaker_id="c1", text="是你扔的？", pre_pause_sec=0.5),
-                DialogueTurn(index=1, speaker_id="c2", text="接着。", pre_pause_sec=0.25),
+                DialogueTurn(
+                    index=0,
+                    speaker_id="c1",
+                    text="是你扔的？",
+                    concurrent_action="低头看了一眼手机屏幕随即抬眼紧盯吴耐眼睛",
+                    listener_reaction="吴耐微微挑眉迎上白朴目光，手指轻转钥匙",
+                    pre_pause_sec=0.5,
+                ),
+                DialogueTurn(
+                    index=1,
+                    speaker_id="c2",
+                    text="接着。",
+                    concurrent_action="手腕轻抬把钥匙递到白朴面前，下巴微扬示意",
+                    listener_reaction="白朴视线顺着钥匙移动，抬手准备接住",
+                    pre_pause_sec=0.25,
+                ),
             ],
         ),
         tcfg,
@@ -105,17 +125,25 @@ def test_h3_prompt_and_graph_across_dialogue_and_offscreen_vo() -> None:
     comp_dlg = compile_h3_omniref_prompt(dlg_shot, scene, [c1, c2])
     assert comp_dlg.attach_ref_audio is True
     assert "<Picture 1>" in comp_dlg.positive_prompt
-    assert "<Subject 1>（白朴）" in comp_dlg.positive_prompt
-    assert "<Picture 2>" in comp_dlg.positive_prompt
-    assert "<Subject 2>（吴耐）" in comp_dlg.positive_prompt
-    assert "<Picture 3>" in comp_dlg.positive_prompt
+    assert "<Subject 1>（白朴，the actor already shown in <Picture 1>）" in comp_dlg.positive_prompt
+    assert "<Subject 2>（吴耐，the actor already shown in <Picture 1>）" in comp_dlg.positive_prompt
+    assert "<Picture 2>" not in comp_dlg.positive_prompt
+    assert "<Picture 3>" not in comp_dlg.positive_prompt
     assert "<Audio 1>: fully_copy" in comp_dlg.positive_prompt
-    # Must wrap spoken lines in MiniMax's dedicated <d>...</d> speech tokens and omit meta-jargon!
-    assert "<d>[Chinese] 是你扔的？</d>" in comp_dlg.positive_prompt
-    assert "<d>[Chinese] 接着。</d>" in comp_dlg.positive_prompt
+    assert "边做动作边自然说出对白 <d>[Chinese] 是你扔的？</d>" in comp_dlg.positive_prompt
+    assert "边做动作边自然说出对白 <d>[Chinese] 接着。</d>" in comp_dlg.positive_prompt
+    assert "紧盯吴耐眼睛" in comp_dlg.positive_prompt
+    assert "严守第四面墙" in comp_dlg.positive_prompt
+    assert "looking directly at camera" in comp_dlg.negative_prompt
     assert "首帧" not in comp_dlg.positive_prompt
     assert "一镜到底" not in comp_dlg.positive_prompt
-    assert "自然柔和的现场光" not in comp_dlg.positive_prompt
+
+    # Also verify off-screen entry mode (`ref_card_char_ids={"c1", "c2"}`) binds <Picture 2> and <Picture 3>
+    comp_multi_ref = compile_h3_omniref_prompt(
+        dlg_shot, scene, [c1, c2], ref_card_char_ids={"c1", "c2"}
+    )
+    assert "<Picture 2>" in comp_multi_ref.positive_prompt
+    assert "<Picture 3>" in comp_multi_ref.positive_prompt
 
     wf_dlg = build_h3_omniref_workflow(
         h3_plan=plan,
@@ -325,3 +353,28 @@ def test_h3_image_assets_and_two_pass_latent_upscale_realism_stack() -> None:
     assert wf_ms["144"]["inputs"]["latent"] == ["141", 0]
     assert wf_ms["127"]["inputs"]["samples"] == ["149", 0]
     assert wf_ms["128"]["inputs"]["samples"] == ["149", 0]
+
+
+def test_expressive_speech_prosody_and_news_anchor_ban() -> None:
+    teen = CharacterSpec(id="c_boy", display_name="小宇", face_hair_anchor="16岁高中少年")
+    dad = CharacterSpec(id="c_dad", display_name="林父", face_hair_anchor="48岁中年父亲")
+
+    # News anchor `zh-CN-YunyangNeural` must be auto-remapped to conversational `zh-CN-YunxiNeural`
+    remapped = _select_edge_neural_voice(teen, VoiceSpec(library="zh-CN-YunyangNeural"), "c_boy")
+    assert remapped == "zh-CN-YunxiNeural"
+
+    clauses = split_dramatic_clauses("货运招标按规矩走，你们那笔黑钱，我林天成绝不会碰。")
+    assert len(clauses) == 3
+
+    panic_p = resolve_dramatic_prosody(
+        DialogueTurn(index=0, speaker_id="c_dad", text="薇薇，抓紧扶手！", emotion="惊恐急喊"),
+        dad,
+        VoiceSpec(),
+    )
+    calm_p = resolve_dramatic_prosody(
+        DialogueTurn(index=0, speaker_id="c_dad", text="货运招标按规矩走。", emotion="阴冷威胁"),
+        dad,
+        VoiceSpec(),
+    )
+    assert panic_p.rate_pct > calm_p.rate_pct
+    assert panic_p.clause_gap_sec < calm_p.clause_gap_sec

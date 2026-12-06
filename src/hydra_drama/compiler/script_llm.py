@@ -34,7 +34,8 @@ COMPILER_SYSTEM_PROMPT = """你是一位资深的真人竖屏9:16短剧导演与
 2. 每个角色的 `face_hair_anchor` 必须完整描述年龄、脸型、五官与发型；`upper_garment_anchor` 必须是无任何Logo/字母/印花的纯色净版上装；`lower_garment_anchor` 描述下装与鞋履。
 3. 每个场景 `scenes` 设定唯一的 `lighting_rig`（`time_of_day`: day/dusk/night/interior_controlled，`primary_light`: 统一主光色温描述），镜头动作里绝不掺杂与之矛盾的光线词，也绝不写“无字幕、禁止火花”等否定词（负向词由下游自动注入）。
 4. 单个镜头最多允许 2 名在场角色 (`character_ids`)，且单镜对话不超过 2 轮；长对话请拆分为正反打特写/中近景 (`cu` / `mcu`)。
-5. JSON 顶层结构：
+5. 【防僵硬念词铁律】严守影视第四面墙，所有镜头必须给出明确的 `eyeline_target`（双人戏视线落在对方眼睛或共同道具上；单人戏视线偏离镜头20-35度投向画外对手或物件，严禁直视镜头）；运镜优先使用 `轻微手持呼吸感运镜` / `缓慢推近` 替代死板固定机位；每一轮台词必须填写 `concurrent_action`（边说话边做的视线转移、转头、手部道具交互动作）与双人戏的 `listener_reaction`（倾听者的眼神/微点头反应），绝不允许站桩干念台词！
+6. JSON 顶层结构：
 {
   "project_id": "slug",
   "title": "剧名",
@@ -65,10 +66,11 @@ COMPILER_SYSTEM_PROMPT = """你是一位资深的真人竖屏9:16短剧导演与
       "shot_no": 1,
       "scene_id": "sc_1",
       "framing": "cu|mcu|ms|fs|ws|empty",
-      "camera_angle": "平视|略俯|仰拍|过肩",
-      "camera_move": "固定机位|缓慢推近|平稳横移",
+      "camera_angle": "平视微侧|略俯|仰拍|过肩",
+      "camera_move": "轻微手持呼吸感运镜|缓慢推近|平稳横移",
       "character_ids": ["c1"],
       "blocking_and_action": "单一连贯的肢体与微表情动作（不含台词引号或【】）",
+      "eyeline_target": "明确的画内对手或画外偏轴25度视线落点（严禁看镜头）",
       "emotion": "情绪词",
       "continuity_mode": "fresh_anchor|bounded_carry",
       "nominal_duration_sec": 3.5,
@@ -78,6 +80,8 @@ COMPILER_SYSTEM_PROMPT = """你是一位资深的真人竖屏9:16短剧导演与
           "text": "纯净台词文本",
           "delivery": "onscreen|offscreen_vo|inner_monologue",
           "emotion": "语气",
+          "concurrent_action": "说话同时进行的转头、眼神变化或手部道具动作",
+          "listener_reaction": "同场另一名角色倾听时的视线与微表情反应（单人镜留空）",
           "pre_pause_sec": 0.5
         }
       ]
@@ -236,6 +240,8 @@ def compile_script_to_episode_spec(
                 text=str(t["text"]),
                 delivery=str(t.get("delivery") or "onscreen"),  # type: ignore[arg-type]
                 emotion=str(t.get("emotion") or ""),
+                concurrent_action=str(t.get("concurrent_action") or "").replace("【", "").replace("】", ""),
+                listener_reaction=str(t.get("listener_reaction") or "").replace("【", "").replace("】", ""),
                 pre_pause_sec=float(t["pre_pause_sec"]) if t.get("pre_pause_sec") is not None else None,
             )
             for t_i, t in enumerate(rs.get("dialogue_turns") or [])
@@ -247,10 +253,11 @@ def compile_script_to_episode_spec(
                 shot_no=int(rs.get("shot_no") or (idx + 1)),
                 scene_id=str(rs["scene_id"]),
                 framing=str(rs.get("framing") or "ms"),  # type: ignore[arg-type]
-                camera_angle=str(rs.get("camera_angle") or "平视"),
-                camera_move=str(rs.get("camera_move") or "固定机位"),
+                camera_angle=str(rs.get("camera_angle") or "平视微侧"),
+                camera_move=str(rs.get("camera_move") or "轻微手持呼吸感运镜"),
                 character_ids=[str(c) for c in (rs.get("character_ids") or [])][:2],
                 blocking_and_action=str(rs.get("blocking_and_action") or "自然表演").replace("【", "").replace("】", ""),
+                eyeline_target=str(rs.get("eyeline_target") or "").replace("【", "").replace("】", ""),
                 emotion=str(rs.get("emotion") or ""),
                 dialogue_turns=turns,
                 continuity_mode=(

@@ -166,7 +166,7 @@ def build_h3_omniref_workflow(
         "image": ["110", 0],
         "frame_idx": 0,
     }
-    if ref_audio_remote is not None:
+    if ref_audio_remote is not None and h3_cfg.audio_guide_mode == "timeline_lock":
         guide_inputs["audio_vae"] = ["107", 0]
         guide_inputs["audio"] = ["115", 0]
     graph["118"] = {"class_type": "MiniMaxH3AddGuide", "inputs": guide_inputs}
@@ -266,7 +266,7 @@ def build_h3_omniref_workflow(
             "image": ["110", 0],
             "frame_idx": 0,
         }
-        if ref_audio_remote is not None:
+        if ref_audio_remote is not None and h3_cfg.audio_guide_mode == "timeline_lock":
             up_guide_inputs["audio_vae"] = ["107", 0]
             up_guide_inputs["audio"] = ["115", 0]
         graph["144"] = {"class_type": "MiniMaxH3AddGuide", "inputs": up_guide_inputs}

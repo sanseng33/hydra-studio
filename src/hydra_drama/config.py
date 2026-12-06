@@ -99,6 +99,15 @@ class LatentUpscaleConfig(BaseModel):
     context_overlap: int = Field(default=22, ge=5)
 
 
+class SpeechConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    backend: Literal["auto", "comfy_t8", "openai_tts", "edge_expressive"] = "auto"
+    openai_model: str = "gpt-4o-mini-tts"
+    clause_breath_pause: bool = True
+    base_clause_gap_sec: float = Field(default=0.16, ge=0.0, le=0.8)
+
+
 class H3EngineConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -120,6 +129,8 @@ class H3EngineConfig(BaseModel):
     video_vae_override: str | None = None
     audio_vae_override: str | None = None
     cinematic_realism_prompt: bool = False
+    attach_character_ref_cards: bool = False
+    audio_guide_mode: Literal["timeline_lock", "voice_timbre_act"] = "timeline_lock"
     realism_loras: list[RealismLoraSpec] = Field(default_factory=list)
     latent_upscale: LatentUpscaleConfig = Field(default_factory=LatentUpscaleConfig)
     nag: NAGConfig = Field(default_factory=NAGConfig)
@@ -155,6 +166,7 @@ class HydraConfig(BaseModel):
     comfy: ComfyConfig = Field(default_factory=ComfyConfig)
     render: RenderConfig = Field(default_factory=RenderConfig)
     timeline: TimelineConfig = Field(default_factory=TimelineConfig)
+    speech: SpeechConfig = Field(default_factory=SpeechConfig)
     keyframe: KeyframeConfig = Field(default_factory=KeyframeConfig)
     h3: H3EngineConfig = Field(default_factory=H3EngineConfig)
     qa: QAConfig = Field(default_factory=QAConfig)

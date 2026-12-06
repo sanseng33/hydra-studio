@@ -159,6 +159,12 @@ def run_stage4_and_5_render(
 
         scene = spec.scenes[shot.scene_id]
         chars_on_screen = [spec.characters[cid] for cid in shot.character_ids[:2]]
+        if cfg.h3.attach_character_ref_cards:
+            ref_card_chars = chars_on_screen
+        else:
+            entry_ids = set(shot.offscreen_entry_ids)
+            ref_card_chars = [c for c in chars_on_screen if c.id in entry_ids]
+
         is_closeup = shot.framing in ("ecu", "cu", "mcu")
         active_triggers = [
             lr.trigger_word
@@ -171,6 +177,7 @@ def run_stage4_and_5_render(
             chars_on_screen,
             realism_triggers=active_triggers,
             cinematic_realism=cfg.h3.cinematic_realism_prompt,
+            ref_card_char_ids={c.id for c in ref_card_chars},
         )
 
         # Determine opening <Picture 1>: photometrically-verified carry tail OR Stage 3 keyframe
@@ -214,6 +221,8 @@ def run_stage4_and_5_render(
                     else None
                 ),
                 "h3_plan": preflight.h3_plan.model_dump(),
+                "attach_ref_cards": cfg.h3.attach_character_ref_cards,
+                "audio_guide_mode": cfg.h3.audio_guide_mode,
                 "realism_loras": [lr.model_dump() for lr in cfg.h3.realism_loras],
                 "latent_upscale": cfg.h3.latent_upscale.model_dump(),
                 "seed": shot.seed,
@@ -268,9 +277,10 @@ def run_stage4_and_5_render(
                 manifest.save(run_dir / "run_manifest.json")
                 continue
 
-        # Upload <Picture 2..3> angle-matched identity cards (NEVER overwritten by <Picture 1>!)
+        # Upload <Picture 2..3> identity cards ONLY for off-screen entry characters (or when explicitly enabled),
+        # preventing frontal Stage 0 mugshots from magnetically pulling actors into staring at the camera!
         char_remotes: list[str] = []
-        for char in chars_on_screen:
+        for char in ref_card_chars:
             is_hidden = char.id in shot.hidden_face_ids
             ref_path = char.resolve_view_asset(
                 shot.framing, shot.camera_angle, hidden_face=is_hidden

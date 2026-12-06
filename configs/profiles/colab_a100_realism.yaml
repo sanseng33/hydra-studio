@@ -17,6 +17,11 @@ render:
   fps: 24
   seed_base: 2026120601
 
+speech:
+  backend: "auto"
+  clause_breath_pause: true
+  base_clause_gap_sec: 0.16
+
 keyframe:
   backend: "minimax_h3_image"
   photographic_realism: true
@@ -40,6 +45,8 @@ h3:
   shift_audio: 3.0
   low_vram_head_chunks: 0
   cinematic_realism_prompt: true
+  attach_character_ref_cards: false   # Pure Keyframe I2VA: eliminates <Picture 2/3> frontal mugshot gaze magnet!
+  audio_guide_mode: "timeline_lock"
   realism_loras:
     - name: "h3-realism-people-t2v-i2v-r2v.safetensors"
       strength: 0.75
