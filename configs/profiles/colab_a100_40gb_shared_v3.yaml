@@ -1,0 +1,81 @@
+# 40GB A100 Shared-Safe Realism + Natural Acting v3 Profile:
+# - Pure Keyframe I2VA (`attach_character_ref_cards: false` -> zero frontal mugshot gaze magnet)
+# - 40GB-safe Pass-2 ContextWindows (`context_length: 90, context_overlap: 22`)
+# - `free_vram_on_stage_switch: false` (never calls POST /free on shared ComfyUI instance)
+
+comfy:
+  timeout_sec: 3600.0
+  poll_interval_sec: 2.5
+  max_retries: 4
+  free_vram_on_stage_switch: false
+
+render:
+  width: 768
+  height: 1344
+  fps: 24
+  seed_base: 2026120601
+
+speech:
+  backend: "auto"
+  clause_breath_pause: true
+  base_clause_gap_sec: 0.16
+
+keyframe:
+  backend: "minimax_h3_image"
+  photographic_realism: true
+  h3_image_unet: "minimax_h3_image_pruned_int8_convrot.safetensors"
+  h3_image_vae: "minimax_h3_image_vae_fp16.safetensors"
+  h3_image_width: 1536
+  h3_image_height: 2752
+  h3_image_steps: 6
+  max_retries: 2
+
+h3:
+  prefer_distilled_omniref: false
+  use_turbo_lora: false
+  unet_override: "minimax_h3_ref2va_int8_convrot.safetensors"
+  steps_base: 20
+  render_width: 544
+  render_height: 960
+  sampler_name: "res_multistep"
+  scheduler: "beta"
+  shift_video: 12.0
+  shift_audio: 3.0
+  low_vram_head_chunks: 0
+  cinematic_realism_prompt: true
+  attach_character_ref_cards: false
+  audio_guide_mode: "timeline_lock"
+  realism_loras:
+    - name: "h3-realism-people-t2v-i2v-r2v.safetensors"
+      strength: 0.75
+      trigger_word: "r34l1sm"
+      closeup_only: false
+    - name: "minimax-h3-facial-realism-closeup-cp2000.safetensors"
+      strength: 0.28
+      trigger_word: "Facial Realism"
+      closeup_only: true
+  latent_upscale:
+    enabled: true
+    model_name: "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
+    width: 768
+    height: 1344
+    steps: 8
+    denoise: 0.36
+    scheduler: "simple"
+    context_length: 90
+    context_overlap: 22
+  nag:
+    enabled: true
+    scale: 4.8
+    alpha: 0.35
+    tau: 2.5
+
+master:
+  enabled: true
+  sample_rate: 48000
+  target_lufs: -14.0
+  true_peak_db: -1.5
+  bgm_duck_db: -10.0
+  highlight_rolloff: true
+  film_grain_strength: 3.2
+  export_srt: true
