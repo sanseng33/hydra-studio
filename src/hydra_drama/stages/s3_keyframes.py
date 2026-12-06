@@ -17,6 +17,7 @@ from ..gates.photometric import check_carry_photometric_drift, load_rgb_uint8
 from ..schema.assets import CharacterSpec
 from ..schema.episode import HydraEpisodeSpec, ShotSpec
 from ..schema.manifest import ArtifactRecord, RunManifest, compute_stage_digest, sha256_file
+from ..workflows.h3_image_assets import build_h3_image_keyframe_workflow
 from ..workflows.keyframe_qwen2511 import build_qwen2511_keyframe_workflow
 
 
@@ -118,9 +119,18 @@ def synthesize_single_shot_keyframe(
         if not is_hidden and char.arcface_centroid:
             expected_centroids[cid] = char.arcface_centroid
 
-    qwen_unet = preflight.resolved_models["qwen_edit_unet"]
-    qwen_clip = preflight.resolved_models["qwen_edit_clip"]
-    qwen_vae = preflight.resolved_models["qwen_edit_vae"]
+    use_h3_img = cfg.keyframe.backend == "minimax_h3_image"
+    qwen_unet = (
+        preflight.resolved_models.get("h3_image_unet", cfg.keyframe.h3_image_unet)
+        if use_h3_img
+        else preflight.resolved_models["qwen_edit_unet"]
+    )
+    qwen_clip = preflight.resolved_models["h3_clip"] if use_h3_img else preflight.resolved_models["qwen_edit_clip"]
+    qwen_vae = (
+        preflight.resolved_models.get("h3_image_vae", cfg.keyframe.h3_image_vae)
+        if use_h3_img
+        else preflight.resolved_models["qwen_edit_vae"]
+    )
 
     text_gate = ocr_gate or CleanTextGate(min_confidence=cfg.qa.ocr_min_confidence)
     face_gate = id_gate or ArcFaceIdentityGate()
@@ -130,21 +140,37 @@ def synthesize_single_shot_keyframe(
 
     for attempt in range(max_attempts):
         cur_seed = (shot.seed + seed_bump * 997 + attempt * 37) & 0x7FFFFFFF
-        wf = build_qwen2511_keyframe_workflow(
-            shot=shot,
-            scene=scene,
-            plate_remote=plate_remote,
-            char_refs_remote=char_refs_remote,
-            unet_name=qwen_unet,
-            clip_name=qwen_clip,
-            vae_name=qwen_vae,
-            width=cfg.render.width,
-            height=cfg.render.height,
-            steps=cfg.keyframe.steps,
-            cfg=cfg.keyframe.cfg,
-            seed=cur_seed,
-            filename_prefix=f"hydra/keyframes/{shot.id}_a{attempt}",
-        )
+        if use_h3_img:
+            wf = build_h3_image_keyframe_workflow(
+                shot=shot,
+                scene=scene,
+                plate_remote=plate_remote,
+                char_refs_remote=char_refs_remote,
+                unet_name=qwen_unet,
+                clip_name=qwen_clip,
+                vae_name=qwen_vae,
+                width=cfg.keyframe.h3_image_width,
+                height=cfg.keyframe.h3_image_height,
+                steps=cfg.keyframe.h3_image_steps,
+                seed=cur_seed,
+                filename_prefix=f"hydra/keyframes/{shot.id}_a{attempt}",
+            )
+        else:
+            wf = build_qwen2511_keyframe_workflow(
+                shot=shot,
+                scene=scene,
+                plate_remote=plate_remote,
+                char_refs_remote=char_refs_remote,
+                unet_name=qwen_unet,
+                clip_name=qwen_clip,
+                vae_name=qwen_vae,
+                width=cfg.render.width,
+                height=cfg.render.height,
+                steps=cfg.keyframe.steps,
+                cfg=cfg.keyframe.cfg,
+                seed=cur_seed,
+                filename_prefix=f"hydra/keyframes/{shot.id}_a{attempt}",
+            )
         pid = client.queue_prompt(wf)
         hist = client.wait_for_history(pid)
         outputs = client.extract_output_files(hist)
@@ -160,7 +186,7 @@ def synthesize_single_shot_keyframe(
             min_similarity=cfg.keyframe.min_arcface_sim,
         )
         last_metrics = {
-            "source": "fresh_anchor_qwen2511",
+            "source": "fresh_anchor_h3_image" if use_h3_img else "fresh_anchor_qwen2511",
             "attempt": attempt + 1,
             "seed": cur_seed,
             "carry_fallback_reason": fallback_reason,
@@ -211,10 +237,30 @@ def run_stage3_keyframes(
     for shot in updated.shots:
         dest = kf_dir / f"{shot.id}.png"
         scene = updated.scenes[shot.scene_id]
+        active_kf_unet = (
+            preflight.resolved_models.get("h3_image_unet", cfg.keyframe.h3_image_unet)
+            if cfg.keyframe.backend == "minimax_h3_image"
+            else preflight.resolved_models["qwen_edit_unet"]
+        )
+        char_view_shas: list[str] = []
+        for cid in shot.character_ids[:2]:
+            c_obj = updated.characters[cid]
+            _, vp = c_obj.resolve_view_asset(
+                shot.framing, shot.camera_angle, hidden_face=(cid in shot.hidden_face_ids)
+            )
+            if vp and Path(vp).exists():
+                char_view_shas.append(sha256_file(vp))
+        plate_sha = (
+            sha256_file(scene.plate_image)
+            if scene.plate_image and Path(scene.plate_image).exists()
+            else None
+        )
         digest = compute_stage_digest(
             {
                 "shot_id": shot.id,
-                "scene_plate": scene.plate_image,
+                "backend": cfg.keyframe.backend,
+                "scene_plate_sha": plate_sha,
+                "char_view_shas": char_view_shas,
                 "chars": shot.character_ids,
                 "hidden": shot.hidden_face_ids,
                 "framing": shot.framing,
@@ -222,7 +268,7 @@ def run_stage3_keyframes(
                 "action": shot.blocking_and_action,
                 "light_override": shot.lighting_override,
                 "seed": shot.seed,
-                "unet": preflight.resolved_models["qwen_edit_unet"],
+                "unet": active_kf_unet,
             }
         )
         if manifest.is_fresh("s3_keyframe", shot.id, digest) and dest.exists():

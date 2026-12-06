@@ -239,42 +239,55 @@ def run_stage6_master(
         concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
         out_mp4 = master_dir / f"{spec.project_id}_ep{spec.episode}_master.mp4"
+        vf_filters: list[str] = []
+        if cfg.master.highlight_rolloff:
+            # Gentle Rec.709 filmic highlight roll-off + slight warm-orange desaturation
+            vf_filters.append("curves=all='0/0 0.78/0.77 1/0.95',eq=saturation=0.94")
+        if cfg.master.film_grain_strength > 0:
+            g_val = round(cfg.master.film_grain_strength, 2)
+            vf_filters.append(f"noise=c0s={g_val}:c0f=t+u")
+
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-i",
+            str(master_wav),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+        ]
+        if vf_filters:
+            cmd += ["-vf", ",".join(vf_filters)]
+        cmd += [
+            "-c:v",
+            "libx264",
+            "-r",
+            str(fps),
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "16",
+            "-preset",
+            "fast",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            str(out_mp4),
+        ]
         proc = subprocess.run(
-            [
-                ffmpeg,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(concat_list),
-                "-i",
-                str(master_wav),
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-c:v",
-                "libx264",
-                "-r",
-                str(fps),
-                "-pix_fmt",
-                "yuv420p",
-                "-crf",
-                "16",
-                "-preset",
-                "fast",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-shortest",
-                str(out_mp4),
-            ],
+            cmd,
             capture_output=True,
             text=True,
             check=False,

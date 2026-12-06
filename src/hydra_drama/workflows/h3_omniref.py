@@ -44,6 +44,7 @@ def build_h3_omniref_workflow(
     seed: int,
     filename_prefix: str,
     nag_scale_override: float | None = None,
+    is_closeup: bool = False,
 ) -> dict[str, Any]:
     """Construct complete ComfyUI API graph for a single joint audio-video H3 shot."""
     if (target_frames - 5) % 17 != 0:
@@ -76,6 +77,23 @@ def build_h3_omniref_workflow(
         }
         model_tail = "101"
 
+    # Optional community realism / anti-plastic LoRA stack (e.g. fal Realism-People + Facial-CloseUp)
+    for l_idx, lora_spec in enumerate(h3_cfg.realism_loras):
+        if lora_spec.closeup_only and not is_closeup:
+            continue
+        if lora_spec.strength <= 0:
+            continue
+        lid = f"101r{l_idx}"
+        graph[lid] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": [model_tail, 0],
+                "lora_name": lora_spec.name,
+                "strength_model": float(lora_spec.strength),
+            },
+        }
+        model_tail = lid
+
     # Mandatory video/audio sigma flow shift
     graph["102"] = {
         "class_type": "MiniMaxH3SigmaShift",
@@ -96,8 +114,9 @@ def build_h3_omniref_workflow(
         model_tail = "103"
 
     eff_nag_scale = float(nag_scale_override if nag_scale_override is not None else h3_cfg.nag.scale)
+    pre_nag_tail = model_tail
 
-    # Core ComfyUI NAGuidance model patcher (steers CFG=1 attention away from negative prompt)
+    # Core ComfyUI NAGuidance model patcher (steers CFG=1 attention away from negative prompt in Pass 1)
     if h3_cfg.nag.enabled and h3_plan.nag_backend == "core_nag_patcher":
         graph["104"] = {
             "class_type": "NAGuidance",
@@ -204,7 +223,87 @@ def build_h3_omniref_workflow(
             "latent_image": ["120", 1],
         },
     }
-    graph["127"] = {"class_type": "VAEDecode", "inputs": {"samples": ["126", 0], "vae": ["106", 0]}}
+    final_samples_node = "126"
+
+    # Optional 2-Pass 3D Latent Upscaler (`MiniMaxH3LatentUpscaleWithModel` + `MiniMaxH3ContextWindows`)
+    if h3_cfg.latent_upscale.enabled:
+        up_cfg = h3_cfg.latent_upscale
+        up_w = int(up_cfg.width)
+        up_h = int(up_cfg.height)
+        graph["140"] = {
+            "class_type": "LatentUpscaleModelLoader",
+            "inputs": {"model_name": up_cfg.model_name},
+        }
+        graph["141"] = {
+            "class_type": "MiniMaxH3LatentUpscaleWithModel",
+            "inputs": {
+                "model": ["140", 0],
+                "samples": ["126", 0],
+                "width": up_w,
+                "height": up_h,
+            },
+        }
+        graph["142"] = {
+            "class_type": "MiniMaxH3ContextWindows",
+            "inputs": {
+                "model": [pre_nag_tail, 0],
+                "context_length": int(up_cfg.context_length),
+                "context_overlap": int(up_cfg.context_overlap),
+                "fuse_method": "pyramid",
+                "freenoise": True,
+                "split_conds_to_windows": False,
+            },
+        }
+        up_ref_inputs = dict(ref_inputs)
+        up_ref_inputs["width"] = up_w
+        up_ref_inputs["height"] = up_h
+        graph["143"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": up_ref_inputs}
+
+        up_guide_inputs: dict[str, Any] = {
+            "positive": ["143", 0],
+            "latent": ["141", 0],
+            "vae": ["106", 0],
+            "image": ["110", 0],
+            "frame_idx": 0,
+        }
+        if ref_audio_remote is not None:
+            up_guide_inputs["audio_vae"] = ["107", 0]
+            up_guide_inputs["audio"] = ["115", 0]
+        graph["144"] = {"class_type": "MiniMaxH3AddGuide", "inputs": up_guide_inputs}
+
+        graph["145"] = {
+            "class_type": "CFGGuider",
+            "inputs": {
+                "model": ["142", 0],
+                "positive": ["144", 0],
+                "negative": ["121", 0],
+                "cfg": 1.0,
+            },
+        }
+        graph["146"] = {"class_type": "RandomNoise", "inputs": {"noise_seed": int(seed) + 7}}
+        graph["147"] = {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}}
+        graph["148"] = {
+            "class_type": "BasicScheduler",
+            "inputs": {
+                "model": ["142", 0],
+                "scheduler": up_cfg.scheduler,
+                "steps": int(up_cfg.steps),
+                "denoise": float(up_cfg.denoise),
+            },
+        }
+        graph["149"] = {
+            "class_type": "SamplerCustomAdvanced",
+            "inputs": {
+                "noise": ["146", 0],
+                "guider": ["145", 0],
+                "sampler": ["147", 0],
+                "sigmas": ["148", 0],
+                "latent_image": ["141", 0],
+            },
+        }
+        final_samples_node = "149"
+
+    graph["127"] = {"class_type": "VAEDecode", "inputs": {"samples": [final_samples_node, 0], "vae": ["106", 0]}}
 
     create_video_inputs: dict[str, Any] = {
         "images": ["127", 0],
@@ -215,7 +314,7 @@ def build_h3_omniref_workflow(
     if ref_audio_remote is not None:
         graph["128"] = {
             "class_type": "VAEDecodeAudio",
-            "inputs": {"samples": ["126", 0], "vae": ["107", 0]},
+            "inputs": {"samples": [final_samples_node, 0], "vae": ["107", 0]},
         }
         create_video_inputs["audio"] = ["128", 0]
 

@@ -1,0 +1,263 @@
+"""Native 4.2MP 9:16 Photographic Stage 0 & Stage 3 Builders using `MiniMax-H3-Image`.
+
+Eliminates the #1 upstream source of AI plastic/showroom look (`Qwen-Image-Edit-2511` T2I):
+- Uses `MiniMaxH3ImageConditioning` + `minimax_h3_image_pruned_int8_convrot` at native 4.2MP
+  (`1536x2752`, 6 steps, CFG 1.0, `euler` + `simple`);
+- Replaces sterile grey studio beauty lighting and symmetrical CGI room staging with raw 35mm
+  ARRI/Cooke documentary photography, natural window light falloff, matte skin pores, vellus hair,
+  washed fabric weave, and lived-in architectural imperfections.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ..schema.assets import CharacterSpec, SceneSpec, ViewType
+from ..schema.episode import ShotSpec
+from .keyframe_qwen2511 import FRAMING_CN_LABELS
+
+PHOTO_VIEW_DIRECTIVES: dict[ViewType, str] = {
+    "closeup_front": (
+        "Vertical 9:16 candid 35mm film casting portrait from chest and shoulders up, eye-level camera, "
+        "subject facing lens naturally, relaxed unposed expression, soft overcast side window light "
+        "against an out-of-focus matte warm-grey plaster wall"
+    ),
+    "closeup_3q_left": (
+        "Vertical 9:16 candid 35mm film casting portrait from chest up, three-quarter left profile "
+        "(turned 45 degrees toward camera-left), consistent jawline and nose bridge, soft directional "
+        "side window light against an out-of-focus matte plaster wall"
+    ),
+    "closeup_3q_right": (
+        "Vertical 9:16 candid 35mm film casting portrait from chest up, three-quarter right profile "
+        "(turned 45 degrees toward camera-right), consistent jawline and nose bridge, soft directional "
+        "side window light against an out-of-focus matte plaster wall"
+    ),
+    "medium_front": (
+        "Vertical 9:16 candid 35mm film waist-up medium portrait, natural standing posture facing camera, "
+        "soft directional window light against an out-of-focus matte plaster wall"
+    ),
+    "full_body": (
+        "Vertical 9:16 candid 35mm film full-body portrait from head to shoes, natural standing posture, "
+        "soft directional daylight against a neutral matte architectural wall"
+    ),
+    "back_only": (
+        "Vertical 9:16 candid 35mm film rear-view portrait from behind, subject facing away from camera, "
+        "face completely out of view, showing back of hair and garment drape"
+    ),
+}
+
+ANTI_PLASTIC_SKIN_AND_CLOTH_EN = (
+    "Shot on 35mm Kodak Vision3 500T film with Cooke S4 50mm lens, f/2.2. Authentic unretouched human skin "
+    "with matte finish, visible pores, fine vellus peach fuzz, subtle natural skin tone variation, "
+    "diffuse reflection with zero oily plastic shine or beauty-filter smoothing. "
+    "Garments show tangible washed cotton/wool weave, natural lived-in creases, and gravity drape, "
+    "solid plain unbranded fabric with zero logos, zero text, zero watermarks."
+)
+
+ANTI_CGI_ROOM_EN = (
+    "Shot on ARRI Alexa Mini LF with Cooke S4 35mm lens, natural 35mm film grain, subtle highlight roll-off. "
+    "Authentic lived-in real-world location photography (NOT a 3D architectural render or showroom): "
+    "tangible surface micro-scratches, natural wood grain, faint everyday wear, realistic contact shadows "
+    "and deep ambient occlusion in corners, natural directional light falloff, zero symmetrical staging, "
+    "zero people, zero text, zero signage, zero watermarks."
+)
+
+
+def _build_h3_image_graph(
+    *,
+    unet_name: str,
+    clip_name: str,
+    vae_name: str,
+    prompt: str,
+    width: int,
+    height: int,
+    steps: int,
+    seed: int,
+    filename_prefix: str,
+    ref_remotes: list[str] | None = None,
+) -> dict[str, Any]:
+    graph: dict[str, Any] = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
+        "2": {
+            "class_type": "CLIPLoader",
+            "inputs": {"clip_name": clip_name, "type": "minimax", "device": "default"},
+        },
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
+    }
+
+    cond_inputs: dict[str, Any] = {
+        "clip": ["2", 0],
+        "vae": ["3", 0],
+        "prompt": prompt,
+        "width": int(width),
+        "height": int(height),
+    }
+    for idx, remote in enumerate(ref_remotes or []):
+        load_id = f"2{idx}"
+        graph[load_id] = {"class_type": "LoadImage", "inputs": {"image": remote}}
+        cond_inputs[f"images.image_{idx}"] = [load_id, 0]
+
+    graph["5"] = {"class_type": "MiniMaxH3ImageConditioning", "inputs": cond_inputs}
+    graph["6"] = {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["5", 0]}}
+    graph["7"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "model": ["1", 0],
+            "seed": int(seed),
+            "steps": int(steps),
+            "cfg": 1.0,
+            "sampler_name": "euler",
+            "scheduler": "simple",
+            "positive": ["5", 0],
+            "negative": ["6", 0],
+            "latent_image": ["5", 1],
+            "denoise": 1.0,
+        },
+    }
+    graph["8"] = {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}}
+    graph["9"] = {
+        "class_type": "SaveImage",
+        "inputs": {"images": ["8", 0], "filename_prefix": filename_prefix},
+    }
+    return graph
+
+
+def build_h3_image_scene_plate_workflow(
+    scene: SceneSpec,
+    *,
+    unet_name: str,
+    clip_name: str,
+    vae_name: str,
+    width: int = 1536,
+    height: int = 2752,
+    steps: int = 6,
+    seed: int = 1001,
+    filename_prefix: str = "hydra/plates_h3img/plate",
+) -> dict[str, Any]:
+    prompt = (
+        f"Vertical 9:16 empty live-action film location plate (strictly empty room/environment, no people, "
+        f"no human figures). Location details: {scene.environment_anchor}. "
+        f"Lighting setup: {scene.lighting_rig.primary_light}. {ANTI_CGI_ROOM_EN}"
+    )
+    return _build_h3_image_graph(
+        unet_name=unet_name,
+        clip_name=clip_name,
+        vae_name=vae_name,
+        prompt=prompt,
+        width=width,
+        height=height,
+        steps=steps,
+        seed=seed,
+        filename_prefix=filename_prefix,
+    )
+
+
+def build_h3_image_character_view_workflow(
+    character: CharacterSpec,
+    view_type: ViewType,
+    *,
+    unet_name: str,
+    clip_name: str,
+    vae_name: str,
+    base_ref_remote: str | None = None,
+    width: int = 1536,
+    height: int = 2752,
+    steps: int = 6,
+    seed: int = 2001,
+    filename_prefix: str = "hydra/chars_h3img/view",
+) -> dict[str, Any]:
+    directive = PHOTO_VIEW_DIRECTIVES[view_type]
+    hidden = view_type == "back_only"
+    framing_hint = "fs" if view_type in ("full_body", "back_only") else "cu"
+    appearance = character.appearance_description(framing_hint, hidden_face=hidden)
+
+    if base_ref_remote:
+        prompt = (
+            f"Keep the exact same real human actor from <Picture 1>, preserving identical bone structure, "
+            f"facial features, age, hair, and natural matte skin texture. {directive}. "
+            f"Subject & wardrobe details: {appearance}. {ANTI_PLASTIC_SKIN_AND_CLOTH_EN}"
+        )
+        refs = [base_ref_remote]
+    else:
+        prompt = (
+            f"{directive}. Real unretouched East Asian film actor: {appearance}. "
+            f"{ANTI_PLASTIC_SKIN_AND_CLOTH_EN}"
+        )
+        refs = None
+
+    return _build_h3_image_graph(
+        unet_name=unet_name,
+        clip_name=clip_name,
+        vae_name=vae_name,
+        prompt=prompt,
+        width=width,
+        height=height,
+        steps=steps,
+        seed=seed,
+        filename_prefix=filename_prefix,
+        ref_remotes=refs,
+    )
+
+
+def build_h3_image_keyframe_workflow(
+    *,
+    shot: ShotSpec,
+    scene: SceneSpec,
+    plate_remote: str,
+    char_refs_remote: list[tuple[CharacterSpec, str, bool]],
+    unet_name: str,
+    clip_name: str,
+    vae_name: str,
+    width: int = 1536,
+    height: int = 2752,
+    steps: int = 6,
+    seed: int,
+    filename_prefix: str,
+) -> dict[str, Any]:
+    framing_desc = FRAMING_CN_LABELS[shot.framing]
+    light_clause = scene.lighting_rig.primary_light
+    if shot.lighting_override:
+        light_clause = f"{light_clause}, {shot.lighting_override}"
+
+    refs = [plate_remote]
+    if not char_refs_remote:
+        prompt = (
+            f"Edit <Picture 1> into a vertical 9:16 live-action 35mm cinema frame ({framing_desc}, {shot.camera_angle}). "
+            f"Scene action & staging: {shot.blocking_and_action}. Lighting: {light_clause}. {ANTI_CGI_ROOM_EN}"
+        )
+    else:
+        char_clauses: list[str] = []
+        for idx, (char, ref_remote, is_hidden) in enumerate(char_refs_remote[:2], start=2):
+            refs.append(ref_remote)
+            app = char.appearance_description(shot.framing, hidden_face=is_hidden)
+            if is_hidden:
+                char_clauses.append(
+                    f"place the person from <Picture {idx}> ({char.display_name}, {app}) seen from behind with face out of frame"
+                )
+            else:
+                char_clauses.append(
+                    f"naturally integrate the exact actor from <Picture {idx}> ({char.display_name}, {app}) into the real room of <Picture 1>, "
+                    f"preserving <Picture {idx}>'s exact facial bone structure and outfit"
+                )
+        joined = "; ".join(char_clauses)
+        prompt = (
+            f"Vertical 9:16 live-action 35mm film still in the exact location of <Picture 1> ({framing_desc}, {shot.camera_angle}). "
+            f"In <Picture 1>'s space, {joined}. Staging & natural candid posture: {shot.blocking_and_action}, "
+            f"lips naturally closed or subtly poised before speaking. "
+            f"Relight skin and clothing physically to match <Picture 1>'s directional environment light ({light_clause}) "
+            f"with authentic contact shadows and ambient occlusion where subjects touch furniture. "
+            f"{ANTI_PLASTIC_SKIN_AND_CLOTH_EN}"
+        )
+
+    return _build_h3_image_graph(
+        unet_name=unet_name,
+        clip_name=clip_name,
+        vae_name=vae_name,
+        prompt=prompt,
+        width=width,
+        height=height,
+        steps=steps,
+        seed=seed,
+        filename_prefix=filename_prefix,
+        ref_remotes=refs,
+    )

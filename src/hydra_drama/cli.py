@@ -80,6 +80,7 @@ def preflight_cmd(
         system_stats=stats,
         object_info=obj_info,
         h3_cfg=cfg.h3,
+        keyframe_cfg=cfg.keyframe,
     )
 
     console.print(f"[bold]ComfyUI Host:[/bold] {report.comfy_url}")

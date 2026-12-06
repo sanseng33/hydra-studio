@@ -118,6 +118,7 @@ def run_episode_pipeline(
             system_stats=stats,
             object_info=obj_info,
             h3_cfg=cfg.h3,
+            keyframe_cfg=cfg.keyframe,
         )
         if not preflight.is_ready_for_full_run:
             raise PreflightError(

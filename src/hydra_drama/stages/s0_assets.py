@@ -11,6 +11,10 @@ from ..schema.assets import ViewType
 from ..schema.episode import HydraEpisodeSpec
 from ..schema.manifest import ArtifactRecord, RunManifest, compute_stage_digest, sha256_file
 from ..workflows.asset_bootstrap import build_character_view_workflow, build_scene_plate_workflow
+from ..workflows.h3_image_assets import (
+    build_h3_image_character_view_workflow,
+    build_h3_image_scene_plate_workflow,
+)
 
 CANONICAL_VIEWS: tuple[ViewType, ...] = (
     "closeup_front",
@@ -37,9 +41,21 @@ def run_stage0_assets(
     plates_dir.mkdir(parents=True, exist_ok=True)
     chars_dir.mkdir(parents=True, exist_ok=True)
 
-    qwen_unet = preflight.resolved_models["qwen_edit_unet"]
-    qwen_clip = preflight.resolved_models["qwen_edit_clip"]
-    qwen_vae = preflight.resolved_models["qwen_edit_vae"]
+    use_h3_img = cfg.keyframe.backend == "minimax_h3_image"
+    qwen_unet = (
+        preflight.resolved_models.get("h3_image_unet", cfg.keyframe.h3_image_unet)
+        if use_h3_img
+        else preflight.resolved_models["qwen_edit_unet"]
+    )
+    qwen_clip = preflight.resolved_models["h3_clip"] if use_h3_img else preflight.resolved_models["qwen_edit_clip"]
+    qwen_vae = (
+        preflight.resolved_models.get("h3_image_vae", cfg.keyframe.h3_image_vae)
+        if use_h3_img
+        else preflight.resolved_models["qwen_edit_vae"]
+    )
+    img_w = cfg.keyframe.h3_image_width if use_h3_img else cfg.render.width
+    img_h = cfg.keyframe.h3_image_height if use_h3_img else cfg.render.height
+    img_steps = cfg.keyframe.h3_image_steps if use_h3_img else cfg.keyframe.steps
 
     # 1. Scene plates (skip synthesis if user already supplied an existing local plate file)
     for idx, scene in enumerate(updated.scenes.values()):
@@ -49,28 +65,42 @@ def run_stage0_assets(
         digest = compute_stage_digest(
             {
                 "scene_id": scene.id,
+                "backend": cfg.keyframe.backend,
                 "env": scene.environment_anchor,
                 "light": scene.lighting_rig.model_dump(),
                 "unet": qwen_unet,
-                "size": [cfg.render.width, cfg.render.height],
+                "size": [img_w, img_h],
             }
         )
         if manifest.is_fresh("s0_assets", f"plate:{scene.id}", digest) and dest.exists():
             scene.plate_image = str(dest)
             continue
 
-        wf = build_scene_plate_workflow(
-            scene,
-            unet_name=qwen_unet,
-            clip_name=qwen_clip,
-            vae_name=qwen_vae,
-            width=cfg.render.width,
-            height=cfg.render.height,
-            steps=cfg.keyframe.steps,
-            cfg=cfg.keyframe.cfg,
-            seed=cfg.render.seed_base + idx * 13,
-            filename_prefix=f"hydra/plates/{scene.id}",
-        )
+        if use_h3_img:
+            wf = build_h3_image_scene_plate_workflow(
+                scene,
+                unet_name=qwen_unet,
+                clip_name=qwen_clip,
+                vae_name=qwen_vae,
+                width=img_w,
+                height=img_h,
+                steps=img_steps,
+                seed=cfg.render.seed_base + idx * 13,
+                filename_prefix=f"hydra/plates/{scene.id}",
+            )
+        else:
+            wf = build_scene_plate_workflow(
+                scene,
+                unet_name=qwen_unet,
+                clip_name=qwen_clip,
+                vae_name=qwen_vae,
+                width=img_w,
+                height=img_h,
+                steps=img_steps,
+                cfg=cfg.keyframe.cfg,
+                seed=cfg.render.seed_base + idx * 13,
+                filename_prefix=f"hydra/plates/{scene.id}",
+            )
         pid = client.queue_prompt(wf)
         hist = client.wait_for_history(pid)
         outputs = client.extract_output_files(hist)
@@ -153,20 +183,35 @@ def run_stage0_assets(
                     )
                 continue
 
-            wf = build_character_view_workflow(
-                char,
-                vt,
-                unet_name=qwen_unet,
-                clip_name=qwen_clip,
-                vae_name=qwen_vae,
-                base_ref_remote=base_remote,
-                width=cfg.render.width,
-                height=cfg.render.height,
-                steps=cfg.keyframe.steps,
-                cfg=cfg.keyframe.cfg,
-                seed=cfg.render.seed_base + 1000 + c_idx * 97 + v_idx,
-                filename_prefix=f"hydra/chars/{char.id}_{vt}",
-            )
+            if use_h3_img:
+                wf = build_h3_image_character_view_workflow(
+                    char,
+                    vt,
+                    unet_name=qwen_unet,
+                    clip_name=qwen_clip,
+                    vae_name=qwen_vae,
+                    base_ref_remote=base_remote,
+                    width=img_w,
+                    height=img_h,
+                    steps=img_steps,
+                    seed=cfg.render.seed_base + 1000 + c_idx * 97 + v_idx,
+                    filename_prefix=f"hydra/chars/{char.id}_{vt}",
+                )
+            else:
+                wf = build_character_view_workflow(
+                    char,
+                    vt,
+                    unet_name=qwen_unet,
+                    clip_name=qwen_clip,
+                    vae_name=qwen_vae,
+                    base_ref_remote=base_remote,
+                    width=img_w,
+                    height=img_h,
+                    steps=img_steps,
+                    cfg=cfg.keyframe.cfg,
+                    seed=cfg.render.seed_base + 1000 + c_idx * 97 + v_idx,
+                    filename_prefix=f"hydra/chars/{char.id}_{vt}",
+                )
             pid = client.queue_prompt(wf)
             hist = client.wait_for_history(pid)
             outputs = client.extract_output_files(hist)

@@ -48,6 +48,8 @@ def compile_h3_omniref_prompt(
     characters_on_screen: list[CharacterSpec],
     *,
     include_verbatim_d_tag: bool = True,
+    realism_triggers: list[str] | None = None,
+    cinematic_realism: bool = False,
 ) -> CompiledH3Prompt:
     """Compile positive & negative prompts and audio-attachment decision for `MiniMaxH3ReferenceToVideo`."""
     if shot.timeline is None:
@@ -152,20 +154,44 @@ def compile_h3_omniref_prompt(
         action_body = f"0.00s–{grid_sec:.2f}s：{shot.blocking_and_action}。{mouth_note}"
         soundscape = "真实克制的自然环境声效，无任何说话人声。"
 
+    triggers_prefix = ""
+    if realism_triggers:
+        uniq = [t.strip() for t in realism_triggers if t.strip()]
+        if uniq:
+            triggers_prefix = ", ".join(uniq) + ". "
+
+    if cinematic_realism:
+        realism_tail = (
+            "Single continuous unbroken camera take from start to finish with zero internal jump cuts. "
+            "Shot on ARRI Alexa Mini LF with Cooke S4 35mm T2.0 prime lens, Kodak Vision3 500T film stock. "
+            "Natural matte skin texture with visible pores, fine vellus hair, subtle skin tone variation, "
+            "diffuse light reflection without oily specular shine; washed natural fabric weave with lived-in "
+            "creases; authentic room contact shadows, ambient occlusion, and natural directional light falloff."
+        )
+        extra_neg = (
+            ", plastic skin, waxy face, oily forehead shine, airbrushed beauty filter, porcelain doll skin, "
+            "3D CGI architectural render, sterile showroom staging, oversaturated orange-teal LUT, "
+            "磨皮塑料感, 油光满面, 蜡像假脸, 3D样板间效果图"
+        )
+    else:
+        realism_tail = "真人实拍自然肤质纹理，纯色净版服装面料，光影稳定连续。"
+        extra_neg = ""
+
     positive = (
         "subject_definitions:\n"
         + "\n".join(subj_def_lines)
         + "\n\nretention_analysis:\n"
         + "\n".join(retention_lines)
         + "\n\ndetailed_description:\n"
+        + triggers_prefix
         + visual_header
         + action_body
-        + "真人实拍自然肤质纹理，纯色净版服装面料，光影稳定连续。"
+        + realism_tail
         + f"\n\noverall_soundscape:\n{soundscape}\n\nnon_diegetic_music:\nN/A"
     )
     return CompiledH3Prompt(
         positive_prompt=positive,
-        negative_prompt=shot.compiled_negative_prompt(),
+        negative_prompt=shot.compiled_negative_prompt() + extra_neg,
         attach_ref_audio=attach_audio,
         subject_slot_map=subject_map,
     )

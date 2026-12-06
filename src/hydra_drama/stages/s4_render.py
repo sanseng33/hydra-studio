@@ -159,7 +159,19 @@ def run_stage4_and_5_render(
 
         scene = spec.scenes[shot.scene_id]
         chars_on_screen = [spec.characters[cid] for cid in shot.character_ids[:2]]
-        compiled = compile_h3_omniref_prompt(shot, scene, chars_on_screen)
+        is_closeup = shot.framing in ("ecu", "cu", "mcu")
+        active_triggers = [
+            lr.trigger_word
+            for lr in cfg.h3.realism_loras
+            if lr.strength > 0 and lr.trigger_word and (not lr.closeup_only or is_closeup)
+        ]
+        compiled = compile_h3_omniref_prompt(
+            shot,
+            scene,
+            chars_on_screen,
+            realism_triggers=active_triggers,
+            cinematic_realism=cfg.h3.cinematic_realism_prompt,
+        )
 
         # Determine opening <Picture 1>: photometrically-verified carry tail OR Stage 3 keyframe
         opening_png = keyframes_by_shot[shot.id]
@@ -202,6 +214,8 @@ def run_stage4_and_5_render(
                     else None
                 ),
                 "h3_plan": preflight.h3_plan.model_dump(),
+                "realism_loras": [lr.model_dump() for lr in cfg.h3.realism_loras],
+                "latent_upscale": cfg.h3.latent_upscale.model_dump(),
                 "seed": shot.seed,
             }
         )
@@ -298,6 +312,7 @@ def run_stage4_and_5_render(
                 seed=cur_seed,
                 filename_prefix=f"hydra/clips/{shot.id}_a{attempt}",
                 nag_scale_override=cfg.h3.nag.scale + nag_boost,
+                is_closeup=is_closeup,
             )
             pid = client.queue_prompt(wf)
             hist = client.wait_for_history(pid)
@@ -334,6 +349,8 @@ def run_stage4_and_5_render(
             if not qa_metrics.get("flash_passed", True) or not qa_metrics.get("ocr_passed", True):
                 nag_boost += 1.5  # Strengthen NAG attention suppression against sparks & burned-in subtitles
             if not qa_metrics.get("identity_passed", True) and attempt + 1 < max_attempts:
+                if cfg.comfy.free_vram_on_stage_switch:
+                    client.free_vram()
                 re_kf = run_dir / "s3_keyframes" / f"{shot.id}_reanchor_{attempt + 1}.png"
                 cur_opening_png, _ = synthesize_single_shot_keyframe(
                     shot,
@@ -346,6 +363,8 @@ def run_stage4_and_5_render(
                     id_gate=face_gate,
                     seed_bump=attempt + 1,
                 )
+                if cfg.comfy.free_vram_on_stage_switch:
+                    client.free_vram()
                 carry_source_note = f"reanchored_s3_attempt_{attempt + 1}"
 
         rendered_clips[shot.id] = dest_mp4

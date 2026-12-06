@@ -3,9 +3,14 @@ from __future__ import annotations
 from hydra_drama.comfy.preflight import ResolvedH3SamplingPlan
 from hydra_drama.compiler.h3_prompt import compile_h3_omniref_prompt
 from hydra_drama.compiler.timeline import solve_shot_timeline
-from hydra_drama.config import H3EngineConfig, TimelineConfig
+from hydra_drama.config import H3EngineConfig, LatentUpscaleConfig, RealismLoraSpec, TimelineConfig
 from hydra_drama.schema.assets import CharacterSpec, LightingRig, SceneSpec
 from hydra_drama.schema.episode import DialogueTurn, ShotSpec
+from hydra_drama.workflows.h3_image_assets import (
+    build_h3_image_character_view_workflow,
+    build_h3_image_keyframe_workflow,
+    build_h3_image_scene_plate_workflow,
+)
 from hydra_drama.workflows.h3_omniref import build_h3_omniref_workflow
 from hydra_drama.workflows.keyframe_qwen2511 import build_qwen2511_keyframe_workflow
 
@@ -197,3 +202,126 @@ def test_h3_prompt_and_graph_across_dialogue_and_offscreen_vo() -> None:
     assert "audio" not in wf_vo["118"]["inputs"]
     assert "128" not in wf_vo
     assert "audio" not in wf_vo["129"]["inputs"]
+
+
+def test_h3_image_assets_and_two_pass_latent_upscale_realism_stack() -> None:
+    scene, c1, c2 = _sample_scene_and_cast()
+    tcfg = TimelineConfig()
+
+    plate_wf = build_h3_image_scene_plate_workflow(
+        scene,
+        unet_name="minimax_h3_image_pruned_int8_convrot.safetensors",
+        clip_name="qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        vae_name="minimax_h3_image_vae_fp16.safetensors",
+        seed=11,
+    )
+    assert plate_wf["5"]["class_type"] == "MiniMaxH3ImageConditioning"
+    assert plate_wf["5"]["inputs"]["width"] == 1536
+    assert plate_wf["5"]["inputs"]["height"] == 2752
+    assert "images.image_0" not in plate_wf["5"]["inputs"]
+
+    char_wf = build_h3_image_character_view_workflow(
+        c1,
+        "closeup_3q_left",
+        unet_name="minimax_h3_image_pruned_int8_convrot.safetensors",
+        clip_name="qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        vae_name="minimax_h3_image_vae_fp16.safetensors",
+        base_ref_remote="char_seeds/c1_front.png",
+        seed=22,
+    )
+    assert char_wf["5"]["inputs"]["images.image_0"] == ["20", 0]
+    assert "<Picture 1>" in char_wf["5"]["inputs"]["prompt"]
+
+    shot = solve_shot_timeline(
+        ShotSpec(
+            id="s1-8",
+            shot_no=8,
+            scene_id="sc_night",
+            framing="ms",
+            character_ids=["c1", "c2"],
+            blocking_and_action="两人隔着旧木桌相对而坐",
+            seed=303,
+            dialogue_turns=[DialogueTurn(index=0, speaker_id="c1", text="走吧。")],
+        ),
+        tcfg,
+        measured_takes={0: 0.9},
+    )
+    kf_wf = build_h3_image_keyframe_workflow(
+        shot=shot,
+        scene=scene,
+        plate_remote="plates/sc_night.png",
+        char_refs_remote=[(c1, "views/c1.png", False), (c2, "views/c2.png", False)],
+        unet_name="minimax_h3_image_pruned_int8_convrot.safetensors",
+        clip_name="qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        vae_name="minimax_h3_image_vae_fp16.safetensors",
+        seed=303,
+        filename_prefix="hydra/kf/s1-8",
+    )
+    assert kf_wf["5"]["inputs"]["images.image_0"] == ["20", 0]
+    assert kf_wf["5"]["inputs"]["images.image_1"] == ["21", 0]
+    assert kf_wf["5"]["inputs"]["images.image_2"] == ["22", 0]
+
+    h3_cfg = H3EngineConfig(
+        cinematic_realism_prompt=True,
+        realism_loras=[
+            RealismLoraSpec(
+                name="h3-realism-people-t2v-i2v-r2v.safetensors",
+                strength=0.75,
+                trigger_word="r34l1sm",
+            ),
+            RealismLoraSpec(
+                name="minimax-h3-facial-realism-closeup-cp2000.safetensors",
+                strength=0.28,
+                trigger_word="Facial Realism",
+                closeup_only=True,
+            ),
+        ],
+        latent_upscale=LatentUpscaleConfig(enabled=True, width=768, height=1344, steps=8, denoise=0.36),
+    )
+    comp = compile_h3_omniref_prompt(
+        shot,
+        scene,
+        [c1, c2],
+        realism_triggers=["r34l1sm"],
+        cinematic_realism=True,
+    )
+    assert "r34l1sm." in comp.positive_prompt
+    assert "Cooke S4" in comp.positive_prompt
+    assert "plastic skin" in comp.negative_prompt
+
+    plan = ResolvedH3SamplingPlan(
+        mode="base_20step_safe_fallback",
+        unet_name="minimax_h3_ref2va_int8_convrot.safetensors",
+        steps=20,
+        shift_video=12.0,
+        shift_audio=3.0,
+        nag_backend="core_nag_patcher",
+    )
+    wf_ms = build_h3_omniref_workflow(
+        h3_plan=plan,
+        h3_cfg=h3_cfg,
+        clip_name="qwen3vl.safetensors",
+        video_vae_name="vvae.safetensors",
+        audio_vae_name="avae.safetensors",
+        positive_prompt=comp.positive_prompt,
+        negative_prompt=comp.negative_prompt,
+        keyframe_remote="kf/s1-8.png",
+        character_remotes=["id/c1.png", "id/c2.png"],
+        ref_audio_remote="audio/s1-8.wav",
+        width=544,
+        height=960,
+        target_frames=shot.timeline.target_frames,  # type: ignore[union-attr]
+        fps=24,
+        seed=303,
+        filename_prefix="hydra/clips/s1-8",
+        is_closeup=False,
+    )
+    assert "101r0" in wf_ms
+    assert "101r1" not in wf_ms  # closeup_only skipped on medium shot `ms`
+    assert wf_ms["141"]["class_type"] == "MiniMaxH3LatentUpscaleWithModel"
+    assert wf_ms["142"]["class_type"] == "MiniMaxH3ContextWindows"
+    assert wf_ms["143"]["inputs"]["width"] == 768
+    assert wf_ms["143"]["inputs"]["height"] == 1344
+    assert wf_ms["144"]["inputs"]["latent"] == ["141", 0]
+    assert wf_ms["127"]["inputs"]["samples"] == ["149", 0]
+    assert wf_ms["128"]["inputs"]["samples"] == ["149", 0]

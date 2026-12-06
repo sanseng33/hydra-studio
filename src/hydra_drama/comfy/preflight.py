@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..config import H3EngineConfig
+from ..config import H3EngineConfig, KeyframeConfig
 from ..models_catalog import MODEL_CATALOG, match_installed_model
 
 
@@ -191,6 +191,7 @@ def inspect_comfy_environment(
     system_stats: dict[str, Any],
     object_info: dict[str, Any],
     h3_cfg: H3EngineConfig,
+    keyframe_cfg: KeyframeConfig | None = None,
 ) -> PreflightReport:
     devices = [
         f"{d.get('name', 'GPU')} ({round(float(d.get('vram_total', 0)) / (1024**3), 1)} GB)"
@@ -202,8 +203,23 @@ def inspect_comfy_environment(
     has_t8 = all(n in available_nodes for n in OPTIONAL_T8_SPEECH_NODES)
     tts_backend: Literal["comfy_t8", "local_edge_tts"] = "comfy_t8" if has_t8 else "local_edge_tts"
 
+    use_h3_img = keyframe_cfg is not None and keyframe_cfg.backend == "minimax_h3_image"
+    req_stage_nodes = dict(REQUIRED_STAGE_NODES)
+    if use_h3_img:
+        req_stage_nodes["stage3_keyframe"] = (
+            "MiniMaxH3ImageConditioning",
+            "ConditioningZeroOut",
+            "KSampler",
+        )
+    if h3_cfg.latent_upscale.enabled:
+        req_stage_nodes["stage4_h3"] = req_stage_nodes["stage4_h3"] + (
+            "LatentUpscaleModelLoader",
+            "MiniMaxH3LatentUpscaleWithModel",
+            "MiniMaxH3ContextWindows",
+        )
+
     missing_nodes: dict[str, list[str]] = {}
-    for stage, req_nodes in REQUIRED_STAGE_NODES.items():
+    for stage, req_nodes in req_stage_nodes.items():
         missing = [n for n in req_nodes if n not in available_nodes]
         if missing:
             missing_nodes[stage] = missing
@@ -211,13 +227,23 @@ def inspect_comfy_environment(
     resolved_models: dict[str, str] = {}
     missing_models: list[str] = []
 
+    qwen_slots = {"qwen_edit_unet", "qwen_edit_clip", "qwen_edit_vae"}
     for spec in MODEL_CATALOG:
         installed = _extract_combo_options(object_info, spec.loader_class, spec.loader_input)
         matched = match_installed_model(installed, spec.candidates)
         if matched:
             resolved_models[spec.slot] = matched
-        elif spec.required:
+        elif spec.required and not (use_h3_img and spec.slot in qwen_slots):
             missing_models.append(spec.slot)
+
+    if use_h3_img:
+        if "h3_image_unet" not in resolved_models:
+            missing_models.append("h3_image_unet")
+        if "h3_image_vae" not in resolved_models:
+            missing_models.append("h3_image_vae")
+
+    if h3_cfg.latent_upscale.enabled and "h3_latent_upscaler" not in resolved_models:
+        missing_models.append("h3_latent_upscaler")
 
     # At least one H3 UNet must exist
     if "h3_unet_distilled" not in resolved_models and "h3_unet_base" not in resolved_models:

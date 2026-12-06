@@ -50,9 +50,15 @@ class TimelineConfig(BaseModel):
 class KeyframeConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    backend: Literal["qwen_edit_2511", "flux_kontext"] = "qwen_edit_2511"
+    backend: Literal["qwen_edit_2511", "minimax_h3_image", "flux_kontext"] = "qwen_edit_2511"
     steps: int = Field(default=20, ge=4)
     cfg: float = Field(default=2.5, ge=1.0)
+    photographic_realism: bool = False
+    h3_image_unet: str = "minimax_h3_image_pruned_int8_convrot.safetensors"
+    h3_image_vae: str = "minimax_h3_image_vae_fp16.safetensors"
+    h3_image_width: int = Field(default=1536, ge=512)
+    h3_image_height: int = Field(default=2752, ge=512)
+    h3_image_steps: int = Field(default=6, ge=4)
     max_carry_hops: int = Field(default=2, ge=0, le=4)
     max_luma_drift: float = Field(default=12.0, gt=0.0)
     max_yellow_drift: float = Field(default=6.0, gt=0.0)
@@ -68,6 +74,29 @@ class NAGConfig(BaseModel):
     scale: float = Field(default=4.5, ge=0.0)
     alpha: float = Field(default=0.35, ge=0.0, le=1.0)
     tau: float = Field(default=2.5, ge=1.0)
+
+
+class RealismLoraSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    strength: float = Field(default=0.75, ge=0.0, le=2.0)
+    trigger_word: str = ""
+    closeup_only: bool = False
+
+
+class LatentUpscaleConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    model_name: str = "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
+    width: int = Field(default=768, ge=256)
+    height: int = Field(default=1344, ge=256)
+    steps: int = Field(default=8, ge=4, le=24)
+    denoise: float = Field(default=0.36, gt=0.0, le=1.0)
+    scheduler: str = "simple"
+    context_length: int = Field(default=90, ge=22)
+    context_overlap: int = Field(default=22, ge=5)
 
 
 class H3EngineConfig(BaseModel):
@@ -90,6 +119,9 @@ class H3EngineConfig(BaseModel):
     clip_override: str | None = None
     video_vae_override: str | None = None
     audio_vae_override: str | None = None
+    cinematic_realism_prompt: bool = False
+    realism_loras: list[RealismLoraSpec] = Field(default_factory=list)
+    latent_upscale: LatentUpscaleConfig = Field(default_factory=LatentUpscaleConfig)
     nag: NAGConfig = Field(default_factory=NAGConfig)
 
 
@@ -112,6 +144,8 @@ class MasterConfig(BaseModel):
     target_lufs: float = Field(default=-14.0, le=0.0)
     true_peak_db: float = Field(default=-1.5, le=0.0)
     bgm_duck_db: float = Field(default=-10.0, le=0.0)
+    film_grain_strength: float = Field(default=0.0, ge=0.0, le=20.0)
+    highlight_rolloff: bool = False
     export_srt: bool = True
 
 
