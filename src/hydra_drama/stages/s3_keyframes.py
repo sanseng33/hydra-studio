@@ -10,14 +10,19 @@ from PIL import Image, ImageDraw
 
 from ..comfy.client import ComfyHttpClient
 from ..comfy.preflight import PreflightReport
+from ..compiler.h3_prompt import _INTENTIONAL_ZOOM_RE
 from ..config import HydraConfig
 from ..gates.identity import ArcFaceIdentityGate
 from ..gates.ocr_logo import CleanTextGate
 from ..gates.photometric import check_carry_photometric_drift, load_rgb_uint8
+from ..gates.zoom_lock import verify_or_rectify_tail_keyframe_scale
 from ..schema.assets import CharacterSpec
 from ..schema.episode import HydraEpisodeSpec, ShotSpec
 from ..schema.manifest import ArtifactRecord, RunManifest, compute_stage_digest, sha256_file
-from ..workflows.h3_image_assets import build_h3_image_keyframe_workflow
+from ..workflows.h3_image_assets import (
+    build_h3_image_keyframe_workflow,
+    build_h3_image_tail_anchor_workflow,
+)
 from ..workflows.keyframe_qwen2511 import build_qwen2511_keyframe_workflow
 
 
@@ -217,6 +222,113 @@ def synthesize_single_shot_keyframe(
     return dest_png, {**(best_metrics or last_metrics), "gate_exhausted_warning": True}
 
 
+def synthesize_tail_scale_anchor(
+    shot: ShotSpec,
+    spec: HydraEpisodeSpec,
+    cfg: HydraConfig,
+    preflight: PreflightReport,
+    client: ComfyHttpClient,
+    opening_png: Path,
+    dest_tail_png: Path,
+    *,
+    ocr_gate: CleanTextGate | None = None,
+    id_gate: ArcFaceIdentityGate | None = None,
+    seed_bump: int = 0,
+) -> tuple[Path, dict[str, object]]:
+    """Synthesize & geometry-verify `<shot_id>_tail.png` locked to 1.00x camera scale of `opening_png`."""
+    dest_tail_png.parent.mkdir(parents=True, exist_ok=True)
+    if cfg.keyframe.backend != "minimax_h3_image":
+        shutil.copyfile(opening_png, dest_tail_png)
+        return dest_tail_png, {
+            "source": "opening_tripod_clone",
+            "rectified_bg_scale": 1.0,
+            "face_scale_ratio": 1.0,
+        }
+
+    scene = spec.scenes[shot.scene_id]
+    opening_rgb = load_rgb_uint8(opening_png)
+    opening_remote = client.upload_input_asset(opening_png, category="keyframes")
+
+    char_refs_remote: list[tuple[CharacterSpec, str, bool]] = []
+    expected_centroids: dict[str, list[float]] = {}
+    for cid in shot.character_ids[:2]:
+        char = spec.characters[cid]
+        is_hidden = cid in shot.hidden_face_ids
+        if not is_hidden and "closeup_front" in char.views and Path(char.views["closeup_front"]).exists():
+            view_path: str | None = char.views["closeup_front"]
+        else:
+            _, view_path = char.resolve_view_asset(shot.framing, shot.camera_angle, hidden_face=is_hidden)
+        if view_path and Path(view_path).exists():
+            remote_ref = client.upload_input_asset(view_path, category="char_views")
+            char_refs_remote.append((char, remote_ref, is_hidden))
+            if not is_hidden and char.arcface_centroid:
+                expected_centroids[cid] = char.arcface_centroid
+
+    h3_unet = preflight.resolved_models.get("h3_image_unet", cfg.keyframe.h3_image_unet)
+    h3_clip = preflight.resolved_models["h3_clip"]
+    h3_vae = preflight.resolved_models.get("h3_image_vae", cfg.keyframe.h3_image_vae)
+
+    text_gate = ocr_gate or CleanTextGate(min_confidence=cfg.qa.ocr_min_confidence)
+    face_gate = id_gate or ArcFaceIdentityGate()
+    max_attempts = max(1, min(2, cfg.keyframe.max_retries + 1))
+
+    for attempt in range(max_attempts):
+        cur_seed = (shot.seed + 7919 + seed_bump * 503 + attempt * 173) & 0x7FFFFFFF
+        wf = build_h3_image_tail_anchor_workflow(
+            shot=shot,
+            scene=scene,
+            opening_keyframe_remote=opening_remote,
+            char_refs_remote=char_refs_remote,
+            unet_name=h3_unet,
+            clip_name=h3_clip,
+            vae_name=h3_vae,
+            width=cfg.keyframe.h3_image_width,
+            height=cfg.keyframe.h3_image_height,
+            steps=cfg.keyframe.h3_image_steps,
+            seed=cur_seed,
+            filename_prefix=f"hydra/keyframes/{shot.id}_tail_a{attempt}",
+        )
+        pid = client.queue_prompt(wf)
+        hist = client.wait_for_history(pid)
+        outputs = client.extract_output_files(hist)
+        if not outputs:
+            continue
+        client.download_output(outputs[0], dest_tail_png)
+        cand_rgb = load_rgb_uint8(dest_tail_png)
+        scale_res = verify_or_rectify_tail_keyframe_scale(
+            opening_rgb,
+            cand_rgb,
+            face_gate=face_gate,
+        )
+        rect_rgb = scale_res.rectified_rgb
+        ocr_v = text_gate.check_frames([rect_rgb])
+        id_v = face_gate.verify_frames(
+            [rect_rgb],
+            expected_centroids,
+            min_similarity=max(0.40, cfg.keyframe.min_arcface_sim - 0.03),
+        )
+        if scale_res.passed and ocr_v.passed and id_v.passed:
+            Image.fromarray(rect_rgb).save(dest_tail_png, format="PNG")
+            return dest_tail_png, {
+                "source": "h3_image_tail_anchor",
+                "attempt": attempt + 1,
+                "seed": cur_seed,
+                "raw_bg_scale": scale_res.raw_bg_scale,
+                "rectified_bg_scale": scale_res.rectified_bg_scale,
+                "face_scale_ratio": scale_res.face_scale_ratio,
+                "was_warped": scale_res.was_warped,
+                "identity_scores": id_v.matched_scores,
+            }
+
+    # Deterministic 1.000x geometric safety fallback: clamp final frame to exact opening tripod scale
+    shutil.copyfile(opening_png, dest_tail_png)
+    return dest_tail_png, {
+        "source": "opening_tripod_fallback",
+        "rectified_bg_scale": 1.0,
+        "face_scale_ratio": 1.0,
+    }
+
+
 def run_stage3_keyframes(
     spec: HydraEpisodeSpec,
     cfg: HydraConfig,
@@ -300,35 +412,65 @@ def run_stage3_keyframes(
         if manifest.is_fresh("s3_keyframe", shot.id, digest) and dest.exists():
             keyframes_by_shot[shot.id] = dest
             ordered_pairs.append((shot, dest))
-            continue
-
-        # Note: `bounded_carry` shots also synthesize a clean anchor keyframe upfront so the Storyboard
-        # Contact Sheet is 100% complete AND Stage 4 has an instant fallback if carry photometrics drift!
-        _, metrics = synthesize_single_shot_keyframe(
-            shot,
-            updated,
-            cfg,
-            preflight,
-            client,
-            dest,
-            carry_frame_candidate=None,
-            ocr_gate=text_gate,
-            id_gate=face_gate,
-        )
-        keyframes_by_shot[shot.id] = dest
-        ordered_pairs.append((shot, dest))
-        manifest.upsert(
-            ArtifactRecord(
-                stage="s3_keyframe",
-                item_id=shot.id,
-                input_digest=digest,
-                status="ok",
-                artifact_path=str(dest),
-                artifact_sha256=sha256_file(dest),
-                metrics=metrics,
+        else:
+            # Note: `bounded_carry` shots also synthesize a clean anchor keyframe upfront so the Storyboard
+            # Contact Sheet is 100% complete AND Stage 4 has an instant fallback if carry photometrics drift!
+            _, metrics = synthesize_single_shot_keyframe(
+                shot,
+                updated,
+                cfg,
+                preflight,
+                client,
+                dest,
+                carry_frame_candidate=None,
+                ocr_gate=text_gate,
+                id_gate=face_gate,
             )
-        )
-        manifest.save(run_dir / "run_manifest.json")
+            keyframes_by_shot[shot.id] = dest
+            ordered_pairs.append((shot, dest))
+            manifest.upsert(
+                ArtifactRecord(
+                    stage="s3_keyframe",
+                    item_id=shot.id,
+                    input_digest=digest,
+                    status="ok",
+                    artifact_path=str(dest),
+                    artifact_sha256=sha256_file(dest),
+                    metrics=metrics,
+                )
+            )
+            manifest.save(run_dir / "run_manifest.json")
+
+        # Synthesize tripod-locked `<shot_id>_tail.png` for non-zoom shots when dual-guide locking is active
+        if cfg.h3.lock_tail_frame_scale and not _INTENTIONAL_ZOOM_RE.search(shot.camera_move):
+            tail_dest = kf_dir / f"{shot.id}_tail.png"
+            tail_digest = compute_stage_digest(
+                {"shot_id": shot.id, "opening_sha": sha256_file(dest), "backend": cfg.keyframe.backend}
+            )
+            if not (manifest.is_fresh("s3_tail_anchor", shot.id, tail_digest) and tail_dest.exists()):
+                _, tail_metrics = synthesize_tail_scale_anchor(
+                    shot,
+                    updated,
+                    cfg,
+                    preflight,
+                    client,
+                    dest,
+                    tail_dest,
+                    ocr_gate=text_gate,
+                    id_gate=face_gate,
+                )
+                manifest.upsert(
+                    ArtifactRecord(
+                        stage="s3_tail_anchor",
+                        item_id=shot.id,
+                        input_digest=tail_digest,
+                        status="ok",
+                        artifact_path=str(tail_dest),
+                        artifact_sha256=sha256_file(tail_dest),
+                        metrics=tail_metrics,
+                    )
+                )
+                manifest.save(run_dir / "run_manifest.json")
 
     if ordered_pairs:
         render_storyboard_contact_sheet(ordered_pairs, kf_dir / "storyboard_sheet.png")

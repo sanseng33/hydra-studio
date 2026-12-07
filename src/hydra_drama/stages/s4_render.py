@@ -7,7 +7,7 @@ from typing import Any
 
 from ..comfy.client import ComfyHttpClient
 from ..comfy.preflight import PreflightReport
-from ..compiler.h3_prompt import compile_h3_omniref_prompt
+from ..compiler.h3_prompt import _INTENTIONAL_ZOOM_RE, compile_h3_omniref_prompt
 from ..config import HydraConfig
 from ..gates.identity import ArcFaceIdentityGate
 from ..gates.media_probe import (
@@ -25,9 +25,10 @@ from ..gates.photometric import (
     check_video_flash_and_burn,
     load_rgb_uint8,
 )
+from ..gates.zoom_lock import ZoomCreepVerdict, check_camera_zoom_creep
 from ..schema.episode import HydraEpisodeSpec, ShotSpec
 from ..schema.manifest import ArtifactRecord, RunManifest, compute_stage_digest, sha256_file
-from ..stages.s3_keyframes import synthesize_single_shot_keyframe
+from ..stages.s3_keyframes import synthesize_single_shot_keyframe, synthesize_tail_scale_anchor
 from ..workflows.h3_omniref import build_h3_omniref_workflow
 
 
@@ -87,12 +88,24 @@ def _evaluate_clip_qa(
         min_similarity=cfg.qa.min_arcface_sim,
     )
 
+    allow_zoom = bool(_INTENTIONAL_ZOOM_RE.search(shot.camera_move))
+    zoom_v = (
+        ZoomCreepVerdict(True, 1.0, 1.0, 1.0, "")
+        if allow_zoom
+        else check_camera_zoom_creep(
+            clip_path,
+            max_zoom_scale=cfg.qa.max_zoom_creep_scale,
+            face_gate=face_gate,
+        )
+    )
+
     passed = (
         grid_v.passed
         and audio_env_v.passed
         and flash_v.passed
         and ocr_v.passed
         and id_v.passed
+        and zoom_v.passed
     )
     metrics: dict[str, Any] = {
         "passed": passed,
@@ -108,6 +121,10 @@ def _evaluate_clip_qa(
         "ocr_hits": ocr_v.hits[:3],
         "identity_passed": id_v.passed,
         "identity_scores": id_v.matched_scores,
+        "zoom_passed": zoom_v.passed,
+        "zoom_effective_scale": zoom_v.effective_scale,
+        "zoom_bg_scale": zoom_v.max_bg_scale,
+        "zoom_face_scale": zoom_v.max_face_scale,
         "reasons": [
             r
             for r in (
@@ -116,6 +133,7 @@ def _evaluate_clip_qa(
                 flash_v.reason,
                 ocr_v.reason,
                 id_v.reason,
+                zoom_v.reason,
             )
             if r
         ],
@@ -207,6 +225,8 @@ def run_stage4_and_5_render(
             else:
                 carry_source_note = f"carry_rejected_reanchored({drift.reason})"
 
+        allow_zoom = bool(_INTENTIONAL_ZOOM_RE.search(shot.camera_move))
+        use_tail_lock = cfg.h3.lock_tail_frame_scale and not allow_zoom
         dest_mp4 = clips_dir / f"{shot.id}.mp4"
         digest = compute_stage_digest(
             {
@@ -214,6 +234,7 @@ def run_stage4_and_5_render(
                 "positive": compiled.positive_prompt,
                 "negative": compiled.negative_prompt,
                 "opening_sha": sha256_file(opening_png),
+                "lock_tail_frame_scale": use_tail_lock,
                 "frames": shot.timeline.target_frames,
                 "audio_sha": (
                     sha256_file(shot.timeline.master_shot_wav_path)
@@ -302,10 +323,34 @@ def run_stage4_and_5_render(
         best_vid_bytes: bytes | None = None
         best_vid_metrics: dict[str, Any] = {}
         cur_opening_png = opening_png
+        cur_tail_png: Path | None = None
+        if use_tail_lock:
+            cand_tail = run_dir / "s3_keyframes" / f"{shot.id}_tail.png"
+            if not cand_tail.exists() or carry_source_note.startswith("carry:"):
+                cand_tail = run_dir / "s3_keyframes" / (
+                    f"{shot.id}_carry_tail.png" if carry_source_note.startswith("carry:") else f"{shot.id}_tail.png"
+                )
+                synthesize_tail_scale_anchor(
+                    shot,
+                    spec,
+                    cfg,
+                    preflight,
+                    client,
+                    cur_opening_png,
+                    cand_tail,
+                    ocr_gate=text_gate,
+                    id_gate=face_gate,
+                )
+            cur_tail_png = cand_tail
         nag_boost = 0.0
 
         for attempt in range(max_attempts):
             opening_remote = client.upload_input_asset(cur_opening_png, category="keyframes")
+            tail_remote = (
+                client.upload_input_asset(cur_tail_png, category="keyframes_tail")
+                if cur_tail_png is not None and cur_tail_png.exists()
+                else None
+            )
             cur_seed = (shot.seed + attempt * 101) & 0x7FFFFFFF
             wf = build_h3_omniref_workflow(
                 h3_plan=preflight.h3_plan,
@@ -324,6 +369,7 @@ def run_stage4_and_5_render(
                 fps=shot.timeline.fps,
                 seed=cur_seed,
                 filename_prefix=f"hydra/clips/{shot.id}_a{attempt}",
+                tail_keyframe_remote=tail_remote,
                 nag_scale_override=cfg.h3.nag.scale + nag_boost,
                 is_closeup=is_closeup,
             )
@@ -357,7 +403,8 @@ def run_stage4_and_5_render(
             )
             id_scores_dict = qa_metrics.get("identity_scores") or {}
             min_vid_id = min(id_scores_dict.values()) if id_scores_dict else 1.0
-            vid_rank = min_vid_id + (1.0 if passed else 0.0)
+            zoom_penalty = max(0.0, float(qa_metrics.get("zoom_effective_scale", 1.0)) - 1.0) * 0.45
+            vid_rank = min_vid_id - zoom_penalty + (1.0 if passed else 0.0)
             if vid_rank > best_vid_rank:
                 best_vid_rank = vid_rank
                 best_vid_bytes = dest_mp4.read_bytes()
@@ -366,8 +413,15 @@ def run_stage4_and_5_render(
                 break
 
             # Targeted self-healing before next attempt:
-            if not qa_metrics.get("flash_passed", True) or not qa_metrics.get("ocr_passed", True):
-                nag_boost += 1.5  # Strengthen NAG attention suppression against sparks & burned-in subtitles
+            if (
+                not qa_metrics.get("flash_passed", True)
+                or not qa_metrics.get("ocr_passed", True)
+                or not qa_metrics.get("zoom_passed", True)
+            ):
+                nag_boost += 1.5  # Strengthen NAG attention suppression against zoom creep, sparks & subtitles
+            if not qa_metrics.get("zoom_passed", True) and use_tail_lock:
+                # Hard-clamp frame_idx=-1 directly to exact opening tripod frame on retry
+                cur_tail_png = cur_opening_png
             if not qa_metrics.get("identity_passed", True) and attempt + 1 < max_attempts:
                 if cfg.comfy.free_vram_on_stage_switch:
                     client.free_vram()

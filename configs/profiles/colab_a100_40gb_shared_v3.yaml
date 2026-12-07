@@ -15,10 +15,16 @@ render:
   fps: 24
   seed_base: 2026120601
 
+timeline:
+  default_pre_roll_sec: 0.30
+  default_turn_gap_sec: 0.18
+  default_post_roll_sec: 0.28
+
 speech:
   backend: "auto"
-  clause_breath_pause: true
-  base_clause_gap_sec: 0.16
+  clause_breath_pause: false
+  base_clause_gap_sec: 0.10
+  calibrate_speaking_rate: true
 
 keyframe:
   backend: "minimax_h3_image"
@@ -44,10 +50,11 @@ h3:
   low_vram_head_chunks: 0
   cinematic_realism_prompt: true
   attach_character_ref_cards: false
+  lock_tail_frame_scale: true
   audio_guide_mode: "timeline_lock"
   realism_loras:
     - name: "h3-realism-people-t2v-i2v-r2v.safetensors"
-      strength: 0.72
+      strength: 0.36
       trigger_word: "r34l1sm"
       closeup_only: false
   latent_upscale:

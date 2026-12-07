@@ -15,6 +15,7 @@ Eliminates flat "news-anchor / teleprompter" prosody that locks H3 actors into s
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import os
 import re
@@ -51,9 +52,191 @@ _FEMALE_DRAMA_VOICES: tuple[str, ...] = (
     "zh-CN-XiaoyiNeural",
     "zh-CN-XiaoxiaoNeural",
 )
-_FEMALE_HINT_RE = re.compile(r"女|姐|妹|姨|婆|娘|female|woman|girl|薇|苏|晴|雪|娜", re.IGNORECASE)
+_FEMALE_HINT_RE = re.compile(r"女|姐|妹|姨|婆|娘|护|female|woman|girl|nurse|薇|苏|晴|雪|娜", re.IGNORECASE)
 _AGE_NUM_RE = re.compile(r"(\d{1,2})\s*(?:岁|yo|year)", re.IGNORECASE)
 _CLAUSE_KEEP_PUNCT_RE = re.compile(r"[^，,；;！？!?…—]+[，,；;！？!?…—]*")
+_SPOKEN_UNIT_RE = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9]+")
+
+
+@dataclass(frozen=True)
+class DramaticActingPlan:
+    emo_category: str
+    instruct_cn: str
+    target_cps_min: float
+    target_cps_max: float
+    emo_alpha: float
+
+
+def compile_dramatic_acting_direction(
+    turn: DialogueTurn,
+    char: CharacterSpec | None,
+    voice: VoiceSpec,
+) -> DramaticActingPlan:
+    """Compile rich acting instruction and target Mandarin short-drama speaking rate (chars/sec)."""
+    emo = f"{turn.emotion} {turn.delivery} {turn.text}".lower()
+    if any(k in emo for k in ("惊恐", "哭喊", "尖叫", "绝望喊", "抓紧", "panic", "scream")):
+        return DramaticActingPlan(
+            emo_category="panic_scream",
+            instruct_cn="极度惊恐危急地失声疾呼哭喊，气息剧烈紧绷带颤音与破音感，语速极快急促有力",
+            target_cps_min=5.2,
+            target_cps_max=6.6,
+            emo_alpha=0.92,
+        )
+    if any(k in emo for k in ("严厉", "急喊", "果断", "干脆", "紧迫", "警觉", "低喝", "站住", "立刻", "马上去")):
+        return DramaticActingPlan(
+            emo_category="urgent_command",
+            instruct_cn="在紧急现场果断干脆、语速紧凑急促有力地发号施令或警觉喝问，重音利落绝不拖沓",
+            target_cps_min=5.1,
+            target_cps_max=6.4,
+            emo_alpha=0.86,
+        )
+    if any(k in emo for k in ("焦灼", "急促", "沉痛", "呼唤", "醒过来", "千万别放弃")):
+        return DramaticActingPlan(
+            emo_category="urgent_plea",
+            instruct_cn="情绪焦灼紧迫又饱含深情与痛惜，气息急促带轻微颤抖，语速紧凑充满感染力",
+            target_cps_min=5.0,
+            target_cps_max=6.0,
+            emo_alpha=0.88,
+        )
+    if any(k in emo for k in ("严词", "回绝", "愤怒", "怒斥", "绝不会碰")):
+        return DramaticActingPlan(
+            emo_category="angry_firm",
+            instruct_cn="神情冷峻威严、压抑怒火铿锵有力地严词回绝，句尾重音掷地有声充满正气",
+            target_cps_min=4.7,
+            target_cps_max=5.6,
+            emo_alpha=0.84,
+        )
+    if any(k in emo for k in ("兴奋", "雀跃", "欢快", "开心", "海边")):
+        return DramaticActingPlan(
+            emo_category="cheerful_bright",
+            instruct_cn="充满阳光朝气与兴奋雀跃的笑意，语调自然上扬、节奏轻快灵动",
+            target_cps_min=5.1,
+            target_cps_max=6.1,
+            emo_alpha=0.82,
+        )
+    if any(k in emo for k in ("悲怆", "凄楚", "哽咽", "悲伤", "哀伤", "碎在路上", "好冷")):
+        return DramaticActingPlan(
+            emo_category="tragic_sob",
+            instruct_cn="悲痛欲绝、嗓音微颤带着压抑哽咽的哭腔与脆弱呼吸气声轻声倾诉，充满破碎感",
+            target_cps_min=3.8,
+            target_cps_max=4.6,
+            emo_alpha=0.90,
+        )
+    if any(k in emo for k in ("阴冷", "威胁", "狠辣", "杀", "活口", "小心刹车", "低语", "敷衍")):
+        return DramaticActingPlan(
+            emo_category="cold_menace",
+            instruct_cn="压低嗓音，用阴冷残忍、暗藏杀机与危险压迫感的低沉气声冷冷开口",
+            target_cps_min=4.1,
+            target_cps_max=4.9,
+            emo_alpha=0.85,
+        )
+    if any(k in emo for k in ("深情", "轻喃", "熟悉", "inner_monologue")):
+        return DramaticActingPlan(
+            emo_category="intimate_murmur",
+            instruct_cn="带着细腻颤动的心绪与恍惚深情的轻柔气声低喃，呼吸自然贴耳",
+            target_cps_min=4.1,
+            target_cps_max=4.9,
+            emo_alpha=0.80,
+        )
+    return DramaticActingPlan(
+        emo_category="warm_gentle",
+        instruct_cn="自然松弛的真人影视实拍生活化口语，带着温和真挚的情感温度与真实气口，严禁播音朗诵腔",
+        target_cps_min=4.7,
+        target_cps_max=5.6,
+        emo_alpha=0.75,
+    )
+
+
+def compact_internal_dead_pauses(
+    pcm: np.ndarray,
+    sample_rate: int,
+    *,
+    has_ellipsis: bool = False,
+) -> np.ndarray:
+    """Trim unnatural internal dead-zero gaps (>130ms, or >260ms with `……`) while keeping natural breath."""
+    if len(pcm) == 0:
+        return pcm
+    arr = match_channels(pcm, 2)
+    hop = max(1, round(0.015 * sample_rate))
+    max_pause_hops = round((0.26 if has_ellipsis else 0.11) / 0.015)
+    keep_chunks: list[np.ndarray] = []
+    silent_run = 0
+    for pos in range(0, len(arr), hop):
+        blk = arr[pos : pos + hop]
+        rms = float(np.sqrt(np.mean(blk**2) + 1e-12))
+        if rms < 0.008:
+            silent_run += 1
+            if silent_run <= max_pause_hops:
+                keep_chunks.append(blk)
+        else:
+            silent_run = 0
+            keep_chunks.append(blk)
+    return np.concatenate(keep_chunks, axis=0) if keep_chunks else arr
+
+
+def calibrate_dramatic_speaking_rate(
+    clean_wav: Path,
+    text: str,
+    acting_plan: DramaticActingPlan,
+    *,
+    sample_rate: int = 32000,
+) -> tuple[Path, float]:
+    """Ensure active spoken pace matches Mandarin short-drama CPS target via pitch-preserving WSOLA."""
+    arr, sr = read_wav_float32(clean_wav)
+    has_ellipsis = "……" in text or "..." in text
+    compacted = compact_internal_dead_pauses(arr, sr, has_ellipsis=has_ellipsis)
+    trimmed, stats = desilence_audio(compacted, sr)
+    write_wav_pcm16(clean_wav, match_channels(trimmed, 2), sr)
+    dur_sec = max(0.20, stats.output_sec)
+
+    n_units = len(_SPOKEN_UNIT_RE.findall(text))
+    if n_units < 2:
+        return clean_wav, dur_sec
+
+    raw_cps = n_units / dur_sec
+    if acting_plan.target_cps_min <= raw_cps <= acting_plan.target_cps_max:
+        return clean_wav, dur_sec
+
+    ffmpeg = _resolve_ffmpeg_bin()
+    if not ffmpeg:
+        return clean_wav, dur_sec
+
+    target_mid = 0.5 * (acting_plan.target_cps_min + acting_plan.target_cps_max)
+    tempo = max(0.86, min(1.38, target_mid / max(raw_cps, 0.5)))
+    if abs(tempo - 1.0) < 0.04:
+        return clean_wav, dur_sec
+
+    stretched = clean_wav.with_name(clean_wav.stem + "_paced.wav")
+    proc = subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(clean_wav),
+            "-filter:a",
+            f"atempo={tempo:.4f}",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            str(stretched),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and stretched.exists():
+        s_arr, s_sr = read_wav_float32(stretched)
+        s_trim, s_stats = desilence_audio(s_arr, s_sr)
+        write_wav_pcm16(clean_wav, match_channels(s_trim, 2), s_sr)
+        stretched.unlink(missing_ok=True)
+        return clean_wav, max(0.20, s_stats.output_sec)
+    return clean_wav, dur_sec
 
 
 @dataclass(frozen=True)
@@ -148,25 +331,29 @@ def resolve_dramatic_prosody(
 
     emo = f"{turn.emotion} {turn.delivery}".lower()
     if any(k in emo for k in ("惊恐", "急喊", "哭喊", "焦灼", "panic", "urgent")):
-        rate += 14
-        pitch += 5
-        gap = max(0.07, base_gap_sec * 0.55)
+        rate += 22
+        pitch += 6
+        gap = max(0.05, base_gap_sec * 0.45)
+    elif any(k in emo for k in ("严厉", "果断", "干脆", "紧迫", "警觉", "低喝")):
+        rate += 18
+        pitch += 2
+        gap = max(0.05, base_gap_sec * 0.50)
     elif any(k in emo for k in ("悲怆", "轻喃", "绝望", "凄楚", "inner_monologue", "offscreen_vo")):
-        rate -= 11
-        pitch -= 3
-        gap = base_gap_sec * 1.45
-    elif any(k in emo for k in ("阴冷", "威胁", "狠辣", "严词", "凝重")):
-        rate -= 7
-        pitch -= 4
-        gap = base_gap_sec * 1.35
-    elif any(k in emo for k in ("兴奋", "雀跃", "欢快", "开心")):
-        rate += 8
-        pitch += 3
-        gap = max(0.10, base_gap_sec * 0.80)
-    elif any(k in emo for k in ("温柔", "宠溺", "安抚", "轻柔", "关切")):
         rate -= 4
-        pitch -= 1
+        pitch -= 3
         gap = base_gap_sec * 1.15
+    elif any(k in emo for k in ("阴冷", "威胁", "狠辣", "严词", "凝重")):
+        rate += 4
+        pitch -= 4
+        gap = base_gap_sec * 0.90
+    elif any(k in emo for k in ("兴奋", "雀跃", "欢快", "开心")):
+        rate += 16
+        pitch += 4
+        gap = max(0.06, base_gap_sec * 0.65)
+    elif any(k in emo for k in ("温柔", "宠溺", "安抚", "轻柔", "关切")):
+        rate += 6
+        pitch += 0
+        gap = base_gap_sec * 0.85
 
     return ProsodyPlan(
         rate_pct=max(-25, min(28, rate)),
@@ -267,12 +454,14 @@ def synthesize_expressive_edge_take(
     shot_id: str,
     *,
     sample_rate: int = 32000,
-    clause_breath_pause: bool = True,
-    base_clause_gap_sec: float = 0.16,
+    clause_breath_pause: bool = False,
+    base_clause_gap_sec: float = 0.10,
+    calibrate_speaking_rate: bool = True,
 ) -> tuple[Path, float]:
-    """Synthesize an emotion-modulated, clause-paced stereo WAV take free of flat newsreader cadence."""
+    """Synthesize an emotion-modulated stereo WAV take with full-sentence prosodic flow."""
     neural_name = _select_edge_neural_voice(char, voice, speaker_id)
     prosody = resolve_dramatic_prosody(turn, char, voice, base_gap_sec=base_clause_gap_sec)
+    acting_plan = compile_dramatic_acting_direction(turn, char, voice)
     clauses = split_dramatic_clauses(turn.text) if clause_breath_pause else [(turn.text, 1.0)]
 
     segments: list[np.ndarray] = []
@@ -300,8 +489,85 @@ def synthesize_expressive_edge_take(
 
     combined = np.concatenate(segments, axis=0) if segments else np.zeros((round(0.25 * sample_rate), 2), dtype=np.float32)
     clean_take = write_wav_pcm16(takes_dir / f"{shot_id}_t{turn.index}_clean.wav", combined, sample_rate)
+    if calibrate_speaking_rate:
+        return calibrate_dramatic_speaking_rate(clean_take, turn.text, acting_plan, sample_rate=sample_rate)
     dur_sec = max(0.20, round(len(combined) / float(sample_rate), 4))
     return clean_take, dur_sec
+
+
+def _synthesize_dramatic_http_take(
+    turn: DialogueTurn,
+    char: CharacterSpec | None,
+    voice: VoiceSpec,
+    speaker_id: str,
+    takes_dir: Path,
+    shot_id: str,
+    *,
+    api_url: str,
+    voicebank_dir: str = "assets/voices",
+    sample_rate: int = 32000,
+    calibrate_speaking_rate: bool = True,
+) -> tuple[Path, float]:
+    """Synthesize genuine emotional acting speech via GPU Dramatic Neural TTS endpoint (IndexTTS-2 / Qwen3-TTS)."""
+    acting_plan = compile_dramatic_acting_direction(turn, char, voice)
+    vb_root = Path(voicebank_dir)
+    # Canonical character base id (e.g. `c_linwei_icu` shares `c_linwei`'s vocal cords!)
+    canonical_spk = speaker_id.removesuffix("_icu")
+    ref_wav_path = vb_root / f"{canonical_spk}_ref.wav"
+    if not ref_wav_path.exists() and (vb_root / f"{speaker_id}_ref.wav").exists():
+        ref_wav_path = vb_root / f"{speaker_id}_ref.wav"
+
+    ref_b64: str | None = None
+    if ref_wav_path.exists():
+        ref_b64 = base64.b64encode(ref_wav_path.read_bytes()).decode("ascii")
+
+    persona = " ".join(
+        filter(
+            None,
+            [
+                char.display_name if char else speaker_id,
+                char.face_hair_anchor if char else "",
+                voice.description or "",
+            ],
+        )
+    )
+    endpoint = api_url.rstrip("/")
+    if not endpoint.endswith("/synthesize"):
+        endpoint = f"{endpoint}/synthesize"
+
+    resp = httpx.post(
+        endpoint,
+        json={
+            "speaker_id": canonical_spk,
+            "text": turn.text,
+            "emotion": turn.emotion,
+            "delivery": turn.delivery,
+            "emo_category": acting_plan.emo_category,
+            "instruct_cn": acting_plan.instruct_cn,
+            "emo_alpha": acting_plan.emo_alpha,
+            "target_cps_min": acting_plan.target_cps_min,
+            "target_cps_max": acting_plan.target_cps_max,
+            "persona": persona,
+            "ref_wav_b64": ref_b64,
+        },
+        timeout=180.0,
+    )
+    resp.raise_for_status()
+    raw_out = takes_dir / f"{shot_id}_t{turn.index}_dramatic_raw.wav"
+    raw_out.write_bytes(resp.content)
+    # Also cache returned voiceprint if voicebank didn't have it yet
+    returned_ref_b64 = resp.headers.get("X-Voice-Ref-B64")
+    if returned_ref_b64 and not ref_wav_path.exists():
+        ref_wav_path.parent.mkdir(parents=True, exist_ok=True)
+        ref_wav_path.write_bytes(base64.b64decode(returned_ref_b64))
+
+    pcm_wav = _ensure_pcm_wav(raw_out, takes_dir / f"{shot_id}_t{turn.index}_pcm.wav", sample_rate)
+    arr, sr = read_wav_float32(pcm_wav)
+    trimmed, stats = desilence_audio(arr, sr)
+    clean_take = write_wav_pcm16(takes_dir / f"{shot_id}_t{turn.index}_clean.wav", match_channels(trimmed, 2), sr)
+    if calibrate_speaking_rate:
+        return calibrate_dramatic_speaking_rate(clean_take, turn.text, acting_plan, sample_rate=sample_rate)
+    return clean_take, max(0.20, stats.output_sec)
 
 
 def _synthesize_openai_expressive_take(
@@ -362,8 +628,13 @@ def run_stage2_speech(
     takes_dir = speech_dir / "takes"
     takes_dir.mkdir(parents=True, exist_ok=True)
 
+    dramatic_url = cfg.speech.dramatic_api_url or os.environ.get("HYDRA_DRAMATIC_TTS_URL")
     has_tts_key = bool(os.environ.get("HYDRA_TTS_API_KEY"))
-    if cfg.speech.backend == "comfy_t8" or (cfg.speech.backend == "auto" and preflight.tts_backend == "comfy_t8"):
+    if cfg.speech.backend == "dramatic_http" or (cfg.speech.backend == "auto" and bool(dramatic_url)):
+        if not dramatic_url:
+            raise RuntimeError("Missing `speech.dramatic_api_url` or `HYDRA_DRAMATIC_TTS_URL` for `dramatic_http`")
+        active_tts = "dramatic_http"
+    elif cfg.speech.backend == "comfy_t8" or (cfg.speech.backend == "auto" and preflight.tts_backend == "comfy_t8"):
         active_tts = "comfy_t8"
     elif cfg.speech.backend == "openai_tts" or (cfg.speech.backend == "auto" and has_tts_key):
         active_tts = "openai_tts"
@@ -397,6 +668,7 @@ def run_stage2_speech(
                 "backend": active_tts,
                 "clause_pause": cfg.speech.clause_breath_pause,
                 "gap": cfg.speech.base_clause_gap_sec,
+                "calibrate_rate": cfg.speech.calibrate_speaking_rate,
                 "seed": shot.seed,
                 "turns": [
                     {
@@ -466,6 +738,24 @@ def run_stage2_speech(
                 )
                 measured[turn.index] = max(0.20, stats.output_sec)
                 desilenced_paths[turn.index] = clean_take
+        elif active_tts == "dramatic_http":
+            assert dramatic_url is not None
+            for turn, voice in turns_with_voices:
+                char = updated.characters.get(turn.speaker_id)
+                clean_take, dur_sec = _synthesize_dramatic_http_take(
+                    turn,
+                    char,
+                    voice,
+                    turn.speaker_id,
+                    takes_dir,
+                    shot.id,
+                    api_url=dramatic_url,
+                    voicebank_dir=cfg.speech.voicebank_dir,
+                    sample_rate=cfg.timeline.audio_sample_rate,
+                    calibrate_speaking_rate=cfg.speech.calibrate_speaking_rate,
+                )
+                measured[turn.index] = dur_sec
+                desilenced_paths[turn.index] = clean_take
         elif active_tts == "openai_tts":
             for turn, voice in turns_with_voices:
                 char = updated.characters.get(turn.speaker_id)
@@ -493,6 +783,7 @@ def run_stage2_speech(
                     sample_rate=cfg.timeline.audio_sample_rate,
                     clause_breath_pause=cfg.speech.clause_breath_pause,
                     base_clause_gap_sec=cfg.speech.base_clause_gap_sec,
+                    calibrate_speaking_rate=cfg.speech.calibrate_speaking_rate,
                 )
                 measured[turn.index] = dur_sec
                 desilenced_paths[turn.index] = clean_take

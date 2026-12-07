@@ -43,6 +43,7 @@ def build_h3_omniref_workflow(
     fps: int,
     seed: int,
     filename_prefix: str,
+    tail_keyframe_remote: str | None = None,
     nag_scale_override: float | None = None,
     is_closeup: bool = False,
 ) -> dict[str, Any]:
@@ -170,6 +171,23 @@ def build_h3_omniref_workflow(
         guide_inputs["audio_vae"] = ["107", 0]
         guide_inputs["audio"] = ["115", 0]
     graph["118"] = {"class_type": "MiniMaxH3AddGuide", "inputs": guide_inputs}
+    pass1_pos_tail = "118"
+
+    # Optional Tail-Frame Tripod Scale Anchor (`MiniMaxH3AddGuide` at `frame_idx=-1`):
+    # Clamps the final latent frame to verified 1.00x camera scale so H3 cannot monotonically zoom into faces!
+    if tail_keyframe_remote is not None:
+        graph["110t"] = {"class_type": "LoadImage", "inputs": {"image": tail_keyframe_remote}}
+        graph["119"] = {
+            "class_type": "MiniMaxH3AddGuide",
+            "inputs": {
+                "positive": ["118", 0],
+                "latent": ["120", 1],
+                "vae": ["106", 0],
+                "image": ["110t", 0],
+                "frame_idx": -1,
+            },
+        }
+        pass1_pos_tail = "119"
 
     # Explicit negative conditioning (SPARK_FX_BAN + SUBTITLE_UI_BAN + IDENTITY_DRIFT_BAN)
     graph["121"] = {
@@ -177,13 +195,13 @@ def build_h3_omniref_workflow(
         "inputs": {"clip": ["105", 0], "text": negative_prompt},
     }
 
-    # Guider selection (connects `positive` from `118` MiniMaxH3AddGuide!)
+    # Guider selection (connects `positive` from chained MiniMaxH3AddGuide tail!)
     if h3_cfg.nag.enabled and h3_plan.nag_backend == "custom_nag_guider":
         graph["122"] = {
             "class_type": "NAGCFGGuider",
             "inputs": {
                 "model": [model_tail, 0],
-                "positive": ["118", 0],
+                "positive": [pass1_pos_tail, 0],
                 "negative": ["121", 0],
                 "cfg": float(h3_cfg.cfg),
                 "nag_scale": eff_nag_scale,
@@ -196,7 +214,7 @@ def build_h3_omniref_workflow(
             "class_type": "CFGGuider",
             "inputs": {
                 "model": [model_tail, 0],
-                "positive": ["118", 0],
+                "positive": [pass1_pos_tail, 0],
                 "negative": ["121", 0],
                 "cfg": float(h3_cfg.cfg),
             },
@@ -270,12 +288,26 @@ def build_h3_omniref_workflow(
             up_guide_inputs["audio_vae"] = ["107", 0]
             up_guide_inputs["audio"] = ["115", 0]
         graph["144"] = {"class_type": "MiniMaxH3AddGuide", "inputs": up_guide_inputs}
+        pass2_pos_tail = "144"
+
+        if tail_keyframe_remote is not None:
+            graph["144t"] = {
+                "class_type": "MiniMaxH3AddGuide",
+                "inputs": {
+                    "positive": ["144", 0],
+                    "latent": ["141", 0],
+                    "vae": ["106", 0],
+                    "image": ["110t", 0],
+                    "frame_idx": -1,
+                },
+            }
+            pass2_pos_tail = "144t"
 
         graph["145"] = {
             "class_type": "CFGGuider",
             "inputs": {
                 "model": ["142", 0],
-                "positive": ["144", 0],
+                "positive": [pass2_pos_tail, 0],
                 "negative": ["121", 0],
                 "cfg": 1.0,
             },

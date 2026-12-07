@@ -102,10 +102,13 @@ class LatentUpscaleConfig(BaseModel):
 class SpeechConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    backend: Literal["auto", "comfy_t8", "openai_tts", "edge_expressive"] = "auto"
+    backend: Literal["auto", "dramatic_http", "comfy_t8", "openai_tts", "edge_expressive"] = "auto"
+    dramatic_api_url: str | None = None
+    voicebank_dir: str = "assets/voices"
     openai_model: str = "gpt-4o-mini-tts"
-    clause_breath_pause: bool = True
-    base_clause_gap_sec: float = Field(default=0.16, ge=0.0, le=0.8)
+    clause_breath_pause: bool = False
+    base_clause_gap_sec: float = Field(default=0.10, ge=0.0, le=0.8)
+    calibrate_speaking_rate: bool = True
 
 
 class H3EngineConfig(BaseModel):
@@ -130,6 +133,7 @@ class H3EngineConfig(BaseModel):
     audio_vae_override: str | None = None
     cinematic_realism_prompt: bool = False
     attach_character_ref_cards: bool = False
+    lock_tail_frame_scale: bool = True
     audio_guide_mode: Literal["timeline_lock", "voice_timbre_act"] = "timeline_lock"
     realism_loras: list[RealismLoraSpec] = Field(default_factory=list)
     latent_upscale: LatentUpscaleConfig = Field(default_factory=LatentUpscaleConfig)
@@ -144,6 +148,7 @@ class QAConfig(BaseModel):
     ocr_min_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
     max_frame_luma_jump: float = Field(default=26.0, gt=0.0)
     max_yellow_burn_ratio: float = Field(default=0.04, gt=0.0, le=1.0)
+    max_zoom_creep_scale: float = Field(default=1.18, ge=1.02, le=3.0)
     max_video_retries: int = Field(default=2, ge=0)
 
 

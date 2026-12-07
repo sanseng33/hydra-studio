@@ -314,3 +314,78 @@ def build_h3_image_keyframe_workflow(
         filename_prefix=filename_prefix,
         ref_remotes=refs,
     )
+
+
+def build_h3_image_tail_anchor_workflow(
+    *,
+    shot: ShotSpec,
+    scene: SceneSpec,
+    opening_keyframe_remote: str,
+    char_refs_remote: list[tuple[CharacterSpec, str, bool]],
+    unet_name: str,
+    clip_name: str,
+    vae_name: str,
+    width: int = 1536,
+    height: int = 2752,
+    steps: int = 6,
+    seed: int,
+    filename_prefix: str,
+) -> dict[str, Any]:
+    """Synthesize a tripod-locked post-dialogue tail keyframe `<shot_id>_tail.png` from `<Picture 1>`.
+
+    Locks 100% identical camera tripod position, focal length, room architecture boundaries, and
+    actor-to-frame scale ratio relative to `<Picture 1>`, while advancing ONLY the actor's subtle
+    settled end-of-shot reaction beat so dual-guide video rendering (`frame_idx=0` + `frame_idx=-1`)
+    has natural forward acting motion with zero camera zoom-in and zero boomerang snap.
+    """
+    framing_en = FRAMING_EN_SPECS[shot.framing]
+    refs = [opening_keyframe_remote]
+    id_clauses: list[str] = []
+    for idx, (char, ref_remote, is_hidden) in enumerate(char_refs_remote[:2], start=2):
+        if is_hidden:
+            continue
+        refs.append(ref_remote)
+        id_clauses.append(
+            f"preserve {char.display_name}'s exact facial identity from <Picture {idx}>"
+        )
+    id_note = (" (" + "; ".join(id_clauses) + ")") if id_clauses else ""
+
+    if not shot.character_ids or shot.framing == "empty":
+        end_pose = (
+            "keep the exact identical room/street composition and camera framing of <Picture 1> "
+            "with only subtle natural ambient lighting continuity"
+        )
+    elif any("双眼完全紧闭" in shot.blocking_and_action or "昏迷" in shot.blocking_and_action for _ in (0,)):
+        end_pose = (
+            f"subtle post-dialogue settled beat of ({shot.blocking_and_action}){id_note}: "
+            "unconscious patient on pillow keeps eyes strictly shut, bedside speaker settles "
+            "head angle by 4-6 degrees with closed lips and emotional gaze on partner"
+        )
+    else:
+        end_pose = (
+            f"subtle settled post-dialogue reaction beat following ({shot.blocking_and_action}){id_note}: "
+            "gently shift head/gaze angle by 5-8 degrees and relax speaking hands/props into their "
+            "natural end-of-line resting position, lips naturally closed after finishing the line, "
+            "eye-line strictly off-camera (never looking at the lens)"
+        )
+
+    prompt = (
+        f"Edit <Picture 1> into the final frame of the exact same locked-tripod cinema shot ({framing_en}). "
+        f"CRITICAL GEOMETRY LOCK: 100% preserve <Picture 1>'s exact camera tripod position, lens focal length, "
+        f"room walls, doorframes, window edges, furniture pixel coordinates, lighting ({scene.lighting_rig.primary_light}), "
+        f"and exact subject body size ratio in the frame (strictly ZERO camera zoom-in, ZERO dolly push-in, "
+        f"ZERO close-up re-cropping, ZERO face magnification!). "
+        f"Only update the actor's subtle end-of-shot pose in place: {end_pose}."
+    )
+    return _build_h3_image_graph(
+        unet_name=unet_name,
+        clip_name=clip_name,
+        vae_name=vae_name,
+        prompt=prompt,
+        width=width,
+        height=height,
+        steps=steps,
+        seed=seed,
+        filename_prefix=filename_prefix,
+        ref_remotes=refs,
+    )
