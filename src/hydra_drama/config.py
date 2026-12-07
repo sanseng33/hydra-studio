@@ -152,6 +152,29 @@ class QAConfig(BaseModel):
     max_video_retries: int = Field(default=2, ge=0)
 
 
+class DirectorVLMConfig(BaseModel):
+    """Cloud high-VRAM multimodal VLM director & semantic QA plugin (targeted at Qwen4-35B-A3B on A100)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    base_url: str = Field(
+        default="http://127.0.0.1:18895/v1",
+        description="OpenAI-compatible /v1 endpoint served by vLLM, SGLang, or llama-server on A100",
+    )
+    api_key: str = "EMPTY"
+    model: str = "Qwen/Qwen4-35B-A3B-FP8"
+    reasoning_effort: Literal["off", "low", "high", "xhigh"] = "low"
+    subtext_reasoning_effort: Literal["off", "low", "high", "xhigh"] = "high"
+    timeout_sec: float = Field(default=90.0, gt=0.0)
+    video_input_mode: Literal["timestamped_frames", "native_mp4"] = "timestamped_frames"
+    video_qa_sample_frames: int = Field(default=8, ge=4, le=24)
+    enable_speech_subtext_director: bool = True
+    enable_tail_anchor_pair_audit: bool = True
+    enable_video_acting_qa: bool = True
+    strict_fail_open: bool = True
+
+
 class MasterConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -181,6 +204,7 @@ class HydraConfig(BaseModel):
     keyframe: KeyframeConfig = Field(default_factory=KeyframeConfig)
     h3: H3EngineConfig = Field(default_factory=H3EngineConfig)
     qa: QAConfig = Field(default_factory=QAConfig)
+    director_vlm: DirectorVLMConfig = Field(default_factory=DirectorVLMConfig)
     master: MasterConfig = Field(default_factory=MasterConfig)
 
 
@@ -213,5 +237,14 @@ def load_config(path: str | Path | None = None, *, comfy_url: str | None = None)
         raw.setdefault("comfy", {})["url"] = effective_url.rstrip("/")
     elif "comfy" in raw and "url" in raw["comfy"]:
         raw["comfy"]["url"] = str(raw["comfy"]["url"]).rstrip("/")
+
+    env_vlm_url = os.environ.get("HYDRA_DIRECTOR_VLM_URL")
+    if env_vlm_url:
+        vlm_block = raw.setdefault("director_vlm", {})
+        vlm_block["base_url"] = env_vlm_url.rstrip("/")
+        vlm_block.setdefault("enabled", True)
+    env_vlm_model = os.environ.get("HYDRA_DIRECTOR_VLM_MODEL")
+    if env_vlm_model:
+        raw.setdefault("director_vlm", {})["model"] = env_vlm_model
 
     return HydraConfig.model_validate(raw)

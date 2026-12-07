@@ -41,6 +41,7 @@ from ..config import HydraConfig
 from ..schema.assets import CharacterSpec, VoiceSpec
 from ..schema.episode import DialogueTurn, HydraEpisodeSpec
 from ..schema.manifest import ArtifactRecord, RunManifest, compute_stage_digest, sha256_file
+from ..vlm.qwen4_director import Qwen4DirectorClient, SubtextActingDirective
 from ..workflows.t8_speech import build_t8_shot_speech_workflow
 
 # Exclude `zh-CN-YunyangNeural` (CCTV News Anchor) from dramatic acting pools!
@@ -457,12 +458,15 @@ def synthesize_expressive_edge_take(
     clause_breath_pause: bool = False,
     base_clause_gap_sec: float = 0.10,
     calibrate_speaking_rate: bool = True,
+    acting_override: DramaticActingPlan | None = None,
+    paced_text_override: str | None = None,
 ) -> tuple[Path, float]:
     """Synthesize an emotion-modulated stereo WAV take with full-sentence prosodic flow."""
     neural_name = _select_edge_neural_voice(char, voice, speaker_id)
     prosody = resolve_dramatic_prosody(turn, char, voice, base_gap_sec=base_clause_gap_sec)
-    acting_plan = compile_dramatic_acting_direction(turn, char, voice)
-    clauses = split_dramatic_clauses(turn.text) if clause_breath_pause else [(turn.text, 1.0)]
+    acting_plan = acting_override or compile_dramatic_acting_direction(turn, char, voice)
+    spoken_text = paced_text_override or turn.text
+    clauses = split_dramatic_clauses(spoken_text) if clause_breath_pause else [(spoken_text, 1.0)]
 
     segments: list[np.ndarray] = []
     for c_idx, (clause_text, gap_mult) in enumerate(clauses):
@@ -507,9 +511,12 @@ def _synthesize_dramatic_http_take(
     voicebank_dir: str = "assets/voices",
     sample_rate: int = 32000,
     calibrate_speaking_rate: bool = True,
+    acting_override: DramaticActingPlan | None = None,
+    paced_text_override: str | None = None,
 ) -> tuple[Path, float]:
     """Synthesize genuine emotional acting speech via GPU Dramatic Neural TTS endpoint (IndexTTS-2 / Qwen3-TTS)."""
-    acting_plan = compile_dramatic_acting_direction(turn, char, voice)
+    acting_plan = acting_override or compile_dramatic_acting_direction(turn, char, voice)
+    spoken_text = paced_text_override or turn.text
     vb_root = Path(voicebank_dir)
     # Canonical character base id (e.g. `c_linwei_icu` shares `c_linwei`'s vocal cords!)
     canonical_spk = speaker_id.removesuffix("_icu")
@@ -539,7 +546,7 @@ def _synthesize_dramatic_http_take(
         endpoint,
         json={
             "speaker_id": canonical_spk,
-            "text": turn.text,
+            "text": spoken_text,
             "emotion": turn.emotion,
             "delivery": turn.delivery,
             "emo_category": acting_plan.emo_category,
@@ -623,12 +630,40 @@ def run_stage2_speech(
     client: ComfyHttpClient,
     run_dir: Path,
     manifest: RunManifest,
+    *,
+    vlm_director: Qwen4DirectorClient | None = None,
 ) -> HydraEpisodeSpec:
     """Synthesize speech takes, measure real speech durations, and build grid-aligned stereo WAVs."""
+    import json
+
     updated = spec.model_copy(deep=True)
     speech_dir = run_dir / "s2_speech"
     takes_dir = speech_dir / "takes"
     takes_dir.mkdir(parents=True, exist_ok=True)
+
+    director = vlm_director or Qwen4DirectorClient(cfg.director_vlm)
+    subtext_map: dict[tuple[str, int], SubtextActingDirective] = (
+        director.direct_episode_dialogue_subtext(updated) if director.is_enabled else {}
+    )
+    if subtext_map:
+        (speech_dir / "qwen4_subtext_directives.json").write_text(
+            json.dumps(
+                {
+                    f"{sid}#t{tidx}": {
+                        "emo_category": d.emo_category,
+                        "instruct_cn": d.instruct_cn,
+                        "paced_text": d.paced_text,
+                        "target_cps_min": d.target_cps_min,
+                        "target_cps_max": d.target_cps_max,
+                        "emo_alpha": d.emo_alpha,
+                    }
+                    for (sid, tidx), d in subtext_map.items()
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
     dramatic_url = cfg.speech.dramatic_api_url or os.environ.get("HYDRA_DRAMATIC_TTS_URL")
     has_tts_key = bool(os.environ.get("HYDRA_TTS_API_KEY"))
@@ -679,6 +714,11 @@ def run_stage2_speech(
                         "emotion": t.emotion,
                         "pre": t.pre_pause_sec,
                         "voice": v.model_dump(),
+                        "vlm_instruct": (
+                            subtext_map[(shot.id, t.index)].instruct_cn
+                            if (shot.id, t.index) in subtext_map
+                            else None
+                        ),
                     }
                     for t, v in turns_with_voices
                 ],
@@ -744,6 +784,18 @@ def run_stage2_speech(
             assert dramatic_url is not None
             for turn, voice in turns_with_voices:
                 char = updated.characters.get(turn.speaker_id)
+                sub_dir = subtext_map.get((shot.id, turn.index))
+                plan_ov = (
+                    DramaticActingPlan(
+                        emo_category=sub_dir.emo_category,
+                        instruct_cn=sub_dir.instruct_cn,
+                        target_cps_min=sub_dir.target_cps_min,
+                        target_cps_max=sub_dir.target_cps_max,
+                        emo_alpha=sub_dir.emo_alpha,
+                    )
+                    if sub_dir
+                    else None
+                )
                 clean_take, dur_sec = _synthesize_dramatic_http_take(
                     turn,
                     char,
@@ -755,6 +807,8 @@ def run_stage2_speech(
                     voicebank_dir=cfg.speech.voicebank_dir,
                     sample_rate=cfg.timeline.audio_sample_rate,
                     calibrate_speaking_rate=cfg.speech.calibrate_speaking_rate,
+                    acting_override=plan_ov,
+                    paced_text_override=sub_dir.paced_text if sub_dir else None,
                 )
                 measured[turn.index] = dur_sec
                 desilenced_paths[turn.index] = clean_take
@@ -775,6 +829,18 @@ def run_stage2_speech(
         else:
             for turn, voice in turns_with_voices:
                 char = updated.characters.get(turn.speaker_id)
+                sub_dir = subtext_map.get((shot.id, turn.index))
+                plan_ov = (
+                    DramaticActingPlan(
+                        emo_category=sub_dir.emo_category,
+                        instruct_cn=sub_dir.instruct_cn,
+                        target_cps_min=sub_dir.target_cps_min,
+                        target_cps_max=sub_dir.target_cps_max,
+                        emo_alpha=sub_dir.emo_alpha,
+                    )
+                    if sub_dir
+                    else None
+                )
                 clean_take, dur_sec = synthesize_expressive_edge_take(
                     turn,
                     char,
@@ -786,6 +852,8 @@ def run_stage2_speech(
                     clause_breath_pause=cfg.speech.clause_breath_pause,
                     base_clause_gap_sec=cfg.speech.base_clause_gap_sec,
                     calibrate_speaking_rate=cfg.speech.calibrate_speaking_rate,
+                    acting_override=plan_ov,
+                    paced_text_override=sub_dir.paced_text if sub_dir else None,
                 )
                 measured[turn.index] = dur_sec
                 desilenced_paths[turn.index] = clean_take

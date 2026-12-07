@@ -19,6 +19,7 @@ from ..gates.zoom_lock import verify_or_rectify_tail_keyframe_scale
 from ..schema.assets import CharacterSpec
 from ..schema.episode import HydraEpisodeSpec, ShotSpec
 from ..schema.manifest import ArtifactRecord, RunManifest, compute_stage_digest, sha256_file
+from ..vlm.qwen4_director import Qwen4DirectorClient
 from ..workflows.h3_image_assets import (
     build_h3_image_keyframe_workflow,
     build_h3_image_tail_anchor_workflow,
@@ -233,6 +234,7 @@ def synthesize_tail_scale_anchor(
     *,
     ocr_gate: CleanTextGate | None = None,
     id_gate: ArcFaceIdentityGate | None = None,
+    vlm_director: Qwen4DirectorClient | None = None,
     seed_bump: int = 0,
 ) -> tuple[Path, dict[str, object]]:
     """Synthesize & geometry-verify `<shot_id>_tail.png` locked to 1.00x camera scale of `opening_png`."""
@@ -270,6 +272,7 @@ def synthesize_tail_scale_anchor(
 
     text_gate = ocr_gate or CleanTextGate(min_confidence=cfg.qa.ocr_min_confidence)
     face_gate = id_gate or ArcFaceIdentityGate()
+    director = vlm_director or Qwen4DirectorClient(cfg.director_vlm)
     max_attempts = max(1, min(2, cfg.keyframe.max_retries + 1))
 
     for attempt in range(max_attempts):
@@ -308,17 +311,21 @@ def synthesize_tail_scale_anchor(
             min_similarity=max(0.40, cfg.keyframe.min_arcface_sim - 0.03),
         )
         if scale_res.passed and ocr_v.passed and id_v.passed:
-            Image.fromarray(rect_rgb).save(dest_tail_png, format="PNG")
-            return dest_tail_png, {
-                "source": "h3_image_tail_anchor",
-                "attempt": attempt + 1,
-                "seed": cur_seed,
-                "raw_bg_scale": scale_res.raw_bg_scale,
-                "rectified_bg_scale": scale_res.rectified_bg_scale,
-                "face_scale_ratio": scale_res.face_scale_ratio,
-                "was_warped": scale_res.was_warped,
-                "identity_scores": id_v.matched_scores,
-            }
+            sem_v = director.audit_opening_and_tail_pair(shot, scene, opening_rgb, rect_rgb)
+            if sem_v.passed:
+                Image.fromarray(rect_rgb).save(dest_tail_png, format="PNG")
+                return dest_tail_png, {
+                    "source": "h3_image_tail_anchor",
+                    "attempt": attempt + 1,
+                    "seed": cur_seed,
+                    "raw_bg_scale": scale_res.raw_bg_scale,
+                    "rectified_bg_scale": scale_res.rectified_bg_scale,
+                    "face_scale_ratio": scale_res.face_scale_ratio,
+                    "was_warped": scale_res.was_warped,
+                    "identity_scores": id_v.matched_scores,
+                    "vlm_tail_passed": sem_v.passed,
+                    "vlm_tail_skipped": sem_v.skipped,
+                }
 
     # Deterministic 1.000x geometric safety fallback: clamp final frame to exact opening tripod scale
     shutil.copyfile(opening_png, dest_tail_png)
@@ -339,6 +346,7 @@ def run_stage3_keyframes(
     *,
     ocr_gate: CleanTextGate | None = None,
     id_gate: ArcFaceIdentityGate | None = None,
+    vlm_director: Qwen4DirectorClient | None = None,
 ) -> tuple[HydraEpisodeSpec, dict[str, Path]]:
     """Generate verified 9:16 opening keyframes for all `fresh_anchor` shots and export Storyboard Sheet."""
     updated = spec.model_copy(deep=True)
@@ -458,6 +466,7 @@ def run_stage3_keyframes(
                     tail_dest,
                     ocr_gate=text_gate,
                     id_gate=face_gate,
+                    vlm_director=vlm_director,
                 )
                 manifest.upsert(
                     ArtifactRecord(

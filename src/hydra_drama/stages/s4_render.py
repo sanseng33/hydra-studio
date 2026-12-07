@@ -29,6 +29,7 @@ from ..gates.zoom_lock import ZoomCreepVerdict, check_camera_zoom_creep
 from ..schema.episode import HydraEpisodeSpec, ShotSpec
 from ..schema.manifest import ArtifactRecord, RunManifest, compute_stage_digest, sha256_file
 from ..stages.s3_keyframes import synthesize_single_shot_keyframe, synthesize_tail_scale_anchor
+from ..vlm.qwen4_director import Qwen4DirectorClient
 from ..workflows.h3_omniref import build_h3_omniref_workflow
 
 
@@ -41,6 +42,7 @@ def _evaluate_clip_qa(
     expect_audio: bool,
     text_gate: CleanTextGate,
     face_gate: ArcFaceIdentityGate,
+    vlm_director: Qwen4DirectorClient | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Run local Stage 5 gates (grid/fps, yellow flash/burn, OCR text, ArcFace identity)."""
     if resolve_ffmpeg_exe() is None:
@@ -99,6 +101,19 @@ def _evaluate_clip_qa(
         )
     )
 
+    director = vlm_director or Qwen4DirectorClient(cfg.director_vlm)
+    sem_v = director.audit_rendered_clip_acting(
+        clip_path,
+        shot,
+        spec.scenes[shot.scene_id],
+        frames,
+    )
+    sem_reason = (
+        ""
+        if sem_v.passed
+        else f"semantic_acting_qa_failed({'; '.join(sem_v.defects[:3])})"
+    )
+
     passed = (
         grid_v.passed
         and audio_env_v.passed
@@ -106,6 +121,7 @@ def _evaluate_clip_qa(
         and ocr_v.passed
         and id_v.passed
         and zoom_v.passed
+        and sem_v.passed
     )
     metrics: dict[str, Any] = {
         "passed": passed,
@@ -125,6 +141,11 @@ def _evaluate_clip_qa(
         "zoom_effective_scale": zoom_v.effective_scale,
         "zoom_bg_scale": zoom_v.max_bg_scale,
         "zoom_face_scale": zoom_v.max_face_scale,
+        "semantic_qa_passed": sem_v.passed,
+        "semantic_qa_skipped": sem_v.skipped,
+        "semantic_defects": sem_v.defects[:4],
+        "semantic_repair_hint": sem_v.prompt_repair_hint,
+        "semantic_negative_boost": sem_v.negative_boost_terms,
         "reasons": [
             r
             for r in (
@@ -134,6 +155,7 @@ def _evaluate_clip_qa(
                 ocr_v.reason,
                 id_v.reason,
                 zoom_v.reason,
+                sem_reason,
             )
             if r
         ],
@@ -152,6 +174,7 @@ def run_stage4_and_5_render(
     *,
     ocr_gate: CleanTextGate | None = None,
     id_gate: ArcFaceIdentityGate | None = None,
+    vlm_director: Qwen4DirectorClient | None = None,
 ) -> dict[str, Path]:
     """Render every shot through unified multi-slot H3 + NAG and validate via Stage 5 QA gates."""
     if preflight.h3_plan is None:
@@ -168,6 +191,7 @@ def run_stage4_and_5_render(
 
     text_gate = ocr_gate or CleanTextGate(min_confidence=cfg.qa.ocr_min_confidence)
     face_gate = id_gate or ArcFaceIdentityGate()
+    director = vlm_director or Qwen4DirectorClient(cfg.director_vlm)
 
     rendered_clips: dict[str, Path] = {}
 
@@ -262,6 +286,7 @@ def run_stage4_and_5_render(
                 expect_audio=compiled.attach_ref_audio,
                 text_gate=text_gate,
                 face_gate=face_gate,
+                vlm_director=director,
             )
             if passed_existing:
                 existing_metrics.update(
@@ -340,9 +365,12 @@ def run_stage4_and_5_render(
                     cand_tail,
                     ocr_gate=text_gate,
                     id_gate=face_gate,
+                    vlm_director=director,
                 )
             cur_tail_png = cand_tail
         nag_boost = 0.0
+        dynamic_pos_suffix = ""
+        dynamic_neg_suffix = ""
 
         for attempt in range(max_attempts):
             opening_remote = client.upload_input_asset(cur_opening_png, category="keyframes")
@@ -358,8 +386,8 @@ def run_stage4_and_5_render(
                 clip_name=clip_name,
                 video_vae_name=video_vae,
                 audio_vae_name=audio_vae,
-                positive_prompt=compiled.positive_prompt,
-                negative_prompt=compiled.negative_prompt,
+                positive_prompt=compiled.positive_prompt + dynamic_pos_suffix,
+                negative_prompt=compiled.negative_prompt + dynamic_neg_suffix,
                 keyframe_remote=opening_remote,
                 character_remotes=char_remotes,
                 ref_audio_remote=audio_remote,
@@ -392,6 +420,7 @@ def run_stage4_and_5_render(
                 expect_audio=compiled.attach_ref_audio,
                 text_gate=text_gate,
                 face_gate=face_gate,
+                vlm_director=director,
             )
             qa_metrics.update(
                 {
@@ -422,6 +451,14 @@ def run_stage4_and_5_render(
             if not qa_metrics.get("zoom_passed", True) and use_tail_lock:
                 # Hard-clamp frame_idx=-1 directly to exact opening tripod frame on retry
                 cur_tail_png = cur_opening_png
+            if not qa_metrics.get("semantic_qa_passed", True):
+                nag_boost += 1.0
+                sem_hint = str(qa_metrics.get("semantic_repair_hint") or "").strip()
+                sem_neg = str(qa_metrics.get("semantic_negative_boost") or "").strip(" ,")
+                if sem_hint and sem_hint not in dynamic_pos_suffix:
+                    dynamic_pos_suffix += f"\nCRITICAL CONTINUITY CONSTRAINT: {sem_hint}"
+                if sem_neg and sem_neg not in dynamic_neg_suffix:
+                    dynamic_neg_suffix += f", {sem_neg}"
             if not qa_metrics.get("identity_passed", True) and attempt + 1 < max_attempts:
                 if cfg.comfy.free_vram_on_stage_switch:
                     client.free_vram()

@@ -73,6 +73,19 @@ h3:
     alpha: 0.35
     tau: 2.5
 
+qa:
+  min_arcface_sim: 0.42
+  max_zoom_creep_scale: 1.18
+  max_video_retries: 2
+
+director_vlm:
+  enabled: false               # Auto-enabled when HYDRA_DIRECTOR_VLM_URL is set or via colab_a100_qwen4_director.yaml
+  base_url: "http://127.0.0.1:18895/v1"
+  model: "Qwen/Qwen4-35B-A3B-FP8"
+  reasoning_effort: "low"
+  subtext_reasoning_effort: "high"
+  video_input_mode: "timestamped_frames"
+
 master:
   enabled: true
   sample_rate: 48000
