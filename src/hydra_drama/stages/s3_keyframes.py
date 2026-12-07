@@ -108,10 +108,16 @@ def synthesize_single_shot_keyframe(
     char_refs_remote: list[tuple[CharacterSpec, str, bool]] = []
     expected_centroids: dict[str, list[float]] = {}
 
+    use_h3_img = cfg.keyframe.backend == "minimax_h3_image"
     for cid in shot.character_ids[:2]:
         char = spec.characters[cid]
         is_hidden = cid in shot.hidden_face_ids
-        _, view_path = char.resolve_view_asset(shot.framing, shot.camera_angle, hidden_face=is_hidden)
+        if use_h3_img and not is_hidden and "closeup_front" in char.views and Path(char.views["closeup_front"]).exists():
+            # Always feed high-resolution `closeup_front` face/collar anchor into 4.2MP H3-Image so
+            # facial bone-structure tokens never degrade on `ms`/`fs` two-shots!
+            view_path: str | None = char.views["closeup_front"]
+        else:
+            _, view_path = char.resolve_view_asset(shot.framing, shot.camera_angle, hidden_face=is_hidden)
         if not view_path or not Path(view_path).exists():
             raise RuntimeError(f"Character {cid} has no resolved view image for shot {shot.id}")
         remote_ref = client.upload_input_asset(view_path, category="char_views")
@@ -136,10 +142,13 @@ def synthesize_single_shot_keyframe(
     face_gate = id_gate or ArcFaceIdentityGate()
 
     last_metrics: dict[str, object] = {}
+    best_score = -2.0
+    best_bytes: bytes | None = None
+    best_metrics: dict[str, object] = {}
     max_attempts = cfg.keyframe.max_retries + 1
 
     for attempt in range(max_attempts):
-        cur_seed = (shot.seed + seed_bump * 997 + attempt * 37) & 0x7FFFFFFF
+        cur_seed = (shot.seed + seed_bump * 997 + attempt * 131) & 0x7FFFFFFF
         if use_h3_img:
             wf = build_h3_image_keyframe_workflow(
                 shot=shot,
@@ -185,6 +194,8 @@ def synthesize_single_shot_keyframe(
             expected_centroids,
             min_similarity=cfg.keyframe.min_arcface_sim,
         )
+        min_id_sim = min(id_verdict.matched_scores.values()) if id_verdict.matched_scores else 1.0
+        cand_rank = min_id_sim + (0.5 if ocr_verdict.passed else 0.0)
         last_metrics = {
             "source": "fresh_anchor_h3_image" if use_h3_img else "fresh_anchor_qwen2511",
             "attempt": attempt + 1,
@@ -194,10 +205,16 @@ def synthesize_single_shot_keyframe(
             "identity_passed": id_verdict.passed,
             "identity_scores": id_verdict.matched_scores,
         }
+        if cand_rank > best_score:
+            best_score = cand_rank
+            best_bytes = dest_png.read_bytes()
+            best_metrics = dict(last_metrics)
         if ocr_verdict.passed and id_verdict.passed:
             return dest_png, last_metrics
 
-    return dest_png, {**last_metrics, "gate_exhausted_warning": True}
+    if best_bytes is not None:
+        dest_png.write_bytes(best_bytes)
+    return dest_png, {**(best_metrics or last_metrics), "gate_exhausted_warning": True}
 
 
 def run_stage3_keyframes(
@@ -219,17 +236,19 @@ def run_stage3_keyframes(
     face_gate = id_gate or ArcFaceIdentityGate()
     text_gate = ocr_gate or CleanTextGate(min_confidence=cfg.qa.ocr_min_confidence)
 
-    # Ensure human characters have ArcFace centroids computed from Stage 0 views when backend is available
+    # Ensure human characters have ArcFace centroids computed strictly from primary `closeup_front` anchor
+    # (never diluted by distant `full_body` views) so identity verification stays razor-sharp!
     for char in updated.characters.values():
         if char.entity_kind == "human" and not char.arcface_centroid:
             ref_candidates = [
                 char.views[k]
-                for k in ("closeup_front", "closeup_3q_left", "closeup_3q_right", "medium_front")
+                for k in ("closeup_front", "closeup_3q_left", "closeup_3q_right")
                 if k in char.views and Path(char.views[k]).exists()
             ]
-            centroid = face_gate.compute_centroid(ref_candidates)
-            if centroid:
-                char.arcface_centroid = centroid
+            if ref_candidates:
+                centroid = face_gate.compute_centroid(ref_candidates[:1])
+                if centroid:
+                    char.arcface_centroid = centroid
 
     keyframes_by_shot: dict[str, Path] = {}
     ordered_pairs: list[tuple[ShotSpec, Path]] = []
@@ -245,9 +264,16 @@ def run_stage3_keyframes(
         char_view_shas: list[str] = []
         for cid in shot.character_ids[:2]:
             c_obj = updated.characters[cid]
-            _, vp = c_obj.resolve_view_asset(
-                shot.framing, shot.camera_angle, hidden_face=(cid in shot.hidden_face_ids)
-            )
+            is_hid = cid in shot.hidden_face_ids
+            if (
+                cfg.keyframe.backend == "minimax_h3_image"
+                and not is_hid
+                and "closeup_front" in c_obj.views
+                and Path(c_obj.views["closeup_front"]).exists()
+            ):
+                vp: str | None = c_obj.views["closeup_front"]
+            else:
+                _, vp = c_obj.resolve_view_asset(shot.framing, shot.camera_angle, hidden_face=is_hid)
             if vp and Path(vp).exists():
                 char_view_shas.append(sha256_file(vp))
         plate_sha = (

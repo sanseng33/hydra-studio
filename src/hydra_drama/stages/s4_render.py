@@ -298,6 +298,9 @@ def run_stage4_and_5_render(
 
         max_attempts = cfg.qa.max_video_retries + 1
         qa_metrics: dict[str, Any] = {}
+        best_vid_rank = -2.0
+        best_vid_bytes: bytes | None = None
+        best_vid_metrics: dict[str, Any] = {}
         cur_opening_png = opening_png
         nag_boost = 0.0
 
@@ -352,6 +355,13 @@ def run_stage4_and_5_render(
                     "nag_scale": round(cfg.h3.nag.scale + nag_boost, 2),
                 }
             )
+            id_scores_dict = qa_metrics.get("identity_scores") or {}
+            min_vid_id = min(id_scores_dict.values()) if id_scores_dict else 1.0
+            vid_rank = min_vid_id + (1.0 if passed else 0.0)
+            if vid_rank > best_vid_rank:
+                best_vid_rank = vid_rank
+                best_vid_bytes = dest_mp4.read_bytes()
+                best_vid_metrics = dict(qa_metrics)
             if passed:
                 break
 
@@ -376,6 +386,10 @@ def run_stage4_and_5_render(
                 if cfg.comfy.free_vram_on_stage_switch:
                     client.free_vram()
                 carry_source_note = f"reanchored_s3_attempt_{attempt + 1}"
+
+        if not qa_metrics.get("passed", False) and best_vid_bytes is not None:
+            dest_mp4.write_bytes(best_vid_bytes)
+            qa_metrics = best_vid_metrics
 
         rendered_clips[shot.id] = dest_mp4
         manifest.upsert(

@@ -249,17 +249,34 @@ def build_h3_image_keyframe_workflow(
                     f"place the person from <Picture {idx}> ({char.display_name}, {app}) seen from behind with face out of frame"
                 )
             else:
+                pos_hint = (
+                    "on the left half of the frame in open three-quarter angle"
+                    if len(char_refs_remote) >= 2 and idx == 2
+                    else (
+                        "on the right half of the frame in open three-quarter angle"
+                        if len(char_refs_remote) >= 2 and idx == 3
+                        else "in natural three-quarter angle"
+                    )
+                )
                 char_clauses.append(
-                    f"naturally integrate the exact actor from <Picture {idx}> ({char.display_name}, {app}) into the real room of <Picture 1>, "
-                    f"preserving <Picture {idx}>'s exact facial bone structure and outfit"
+                    f"place the exact same real human actor from <Picture {idx}> ({char.display_name}, {pos_hint}), "
+                    f"strictly preserving <Picture {idx}>'s exact facial bone structure, eye shape, nose bridge, "
+                    f"hairstyle, and exact age (zero face blending or age drift between subjects!), dressed in {app}"
                 )
         joined = "; ".join(char_clauses)
         if shot.eyeline_target:
-            gaze_rule = f"Eye-line & fourth-wall rule: {shot.eyeline_target} (strictly NEVER looking into the camera lens)."
+            gaze_rule = (
+                f"Eye-line & open three-quarter rule: {shot.eyeline_target}; keep each actor's face in open "
+                f"three-quarter view (~25-35 degrees off-camera so both eyes, nose bridge, and jawline remain "
+                f"clearly recognizable — NEVER flat 90-degree ear-profile that hides half the face, and NEVER "
+                f"staring into the camera lens)."
+            )
         elif len(char_refs_remote) >= 2:
             gaze_rule = (
-                "Eye-line & fourth-wall rule: the two actors engage each other or shared scene props in natural "
-                "three-quarter/profile dramatic blocking, strictly NEVER looking into or posing for the camera."
+                "Eye-line & open three-quarter rule: both actors are staged in cinema open three-quarter view "
+                "(faces ~30 degrees toward camera so both eyes and facial bone structure are clearly visible, "
+                "NEVER flat 90-degree side profile), with eye-lines angled across to each other or shared props "
+                "(strictly NEVER looking into the camera lens)."
             )
         else:
             gaze_rule = (

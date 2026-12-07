@@ -30,7 +30,7 @@ keyframe:
   h3_image_width: 1536
   h3_image_height: 2752
   h3_image_steps: 6
-  max_retries: 2
+  max_retries: 4
 
 h3:
   prefer_distilled_omniref: false
