@@ -14,7 +14,7 @@ from typing import Literal
 @dataclass(frozen=True)
 class ModelSlotSpec:
     slot: str
-    stage: Literal["stage2_tts", "stage3_keyframe", "stage4_h3"]
+    stage: Literal["stage2_tts", "stage3_keyframe", "stage4_h3", "stage6_bgm"]
     loader_class: str
     loader_input: str
     comfy_subdir: str
@@ -215,6 +215,21 @@ MODEL_CATALOG: tuple[ModelSlotSpec, ...] = (
         hf_repo="Comfy-Org/MiniMax-H3",
         hf_filename="latent_upscale_models/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
         description="MiniMax H3 3D Conv Latent Upscaler for Pass-2 skin/fabric detail",
+    ),
+    ModelSlotSpec(
+        slot="acestep_checkpoint",
+        stage="stage6_bgm",
+        loader_class="CheckpointLoaderSimple",
+        loader_input="ckpt_name",
+        comfy_subdir="models/checkpoints",
+        required=False,
+        candidates=(
+            "ace_step_v1.5_all_in_one.safetensors",
+            "ace_step_v1_3.5b.safetensors",
+        ),
+        hf_repo="Comfy-Org/ACE-Step_ComfyUI_repackaged",
+        hf_filename="all_in_one/ace_step_v1_3.5b.safetensors",
+        description="ComfyUI native ACE-Step instrumental BGM generator checkpoint",
     ),
 )
 

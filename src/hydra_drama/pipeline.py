@@ -16,6 +16,7 @@ from typing import Any, Literal
 
 from .comfy.client import ComfyHttpClient
 from .comfy.preflight import PreflightError, PreflightReport, inspect_comfy_environment
+from .compiler.music_director import plan_episode_music_and_sfx
 from .config import HydraConfig
 from .gates.identity import ArcFaceIdentityGate
 from .gates.ocr_logo import CleanTextGate
@@ -99,6 +100,10 @@ def run_episode_pipeline(
         working_spec.scenes = {
             sid: sc for sid, sc in working_spec.scenes.items() if sid in used_scenes
         }
+        working_spec.music_cues = []
+
+    if cfg.master.auto_score_bgm or cfg.master.enable_sfx:
+        working_spec = plan_episode_music_and_sfx(working_spec)
 
     manifest = RunManifest.load_or_create(
         manifest_path,
@@ -175,7 +180,7 @@ def run_episode_pipeline(
 
         master_res: EpisodeMasterResult | None = None
         if target_rank >= 6:
-            # Stage 6: Zero-Drift 48kHz Master Audio + BGM Ducking + SRT + Final MP4
+            # Stage 6: Zero-Drift 48kHz Master Audio + Multi-Act BGM/SFX + SRT + Final MP4
             master_res = run_stage6_master(
                 working_spec,
                 cfg,
@@ -183,6 +188,8 @@ def run_episode_pipeline(
                 out_dir,
                 manifest,
                 bgm_wav_path=bgm_wav_path,
+                client=active_client,
+                preflight=preflight,
             )
             manifest.save(manifest_path)
 

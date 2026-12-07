@@ -23,6 +23,7 @@ from ..config import HydraConfig
 from ..schema.assets import CharacterSpec, LightingRig, SceneSpec, VoiceSpec
 from ..schema.episode import DialogueTurn, HydraEpisodeSpec, ShotSpec
 from .continuity import plan_episode_continuity
+from .music_director import plan_episode_music_and_sfx
 from .timeline import solve_episode_timelines
 
 LLMCompletionFn = Callable[[str, str], str]
@@ -278,4 +279,5 @@ def compile_script_to_episode_spec(
         shots=shots,
     )
     spec = plan_episode_continuity(spec, max_carry_hops=config.keyframe.max_carry_hops)
-    return solve_episode_timelines(spec, config.timeline)
+    spec = solve_episode_timelines(spec, config.timeline)
+    return plan_episode_music_and_sfx(spec)

@@ -48,6 +48,17 @@ OPTIONAL_T8_SPEECH_NODES: tuple[str, ...] = (
     "SaveAudio",
 )
 
+OPTIONAL_ACESTEP_NODES: tuple[str, ...] = (
+    "CheckpointLoaderSimple",
+    "ModelSamplingSD3",
+    "TextEncodeAceStepAudio",
+    "ConditioningZeroOut",
+    "EmptyAceStepLatentAudio",
+    "KSampler",
+    "VAEDecodeAudio",
+    "SaveAudio",
+)
+
 
 class ResolvedH3SamplingPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -72,6 +83,7 @@ class PreflightReport(BaseModel):
     comfy_url: str
     gpu_devices: list[str] = Field(default_factory=list)
     tts_backend: Literal["comfy_t8", "local_edge_tts"] = "local_edge_tts"
+    has_acestep: bool = False
     missing_nodes: dict[str, list[str]] = Field(default_factory=dict)
     resolved_models: dict[str, str] = Field(default_factory=dict)
     missing_models: list[str] = Field(default_factory=list)
@@ -257,10 +269,16 @@ def inspect_comfy_environment(
     except PreflightError as exc:
         warnings.append(str(exc))
 
+    has_acestep = (
+        all(n in available_nodes for n in OPTIONAL_ACESTEP_NODES)
+        and "acestep_checkpoint" in resolved_models
+    )
+
     return PreflightReport(
         comfy_url=comfy_url,
         gpu_devices=devices,
         tts_backend=tts_backend,
+        has_acestep=has_acestep,
         missing_nodes=missing_nodes,
         resolved_models=resolved_models,
         missing_models=missing_models,

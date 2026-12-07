@@ -154,7 +154,13 @@ class MasterConfig(BaseModel):
     sample_rate: int = Field(default=48000, ge=16000)
     target_lufs: float = Field(default=-14.0, le=0.0)
     true_peak_db: float = Field(default=-1.5, le=0.0)
-    bgm_duck_db: float = Field(default=-10.0, le=0.0)
+    auto_score_bgm: bool = True
+    enable_sfx: bool = True
+    bgm_backend: Literal["hybrid", "soundbank_only", "acestep_only"] = "hybrid"
+    soundbank_dir: str = "assets/soundbank"
+    bgm_base_rms_db: float = Field(default=-17.5, le=-6.0)
+    bgm_duck_db: float = Field(default=-8.0, le=0.0)
+    sfx_gain_db: float = Field(default=-14.0, le=0.0)
     film_grain_strength: float = Field(default=0.0, ge=0.0, le=20.0)
     highlight_rolloff: bool = False
     export_srt: bool = True

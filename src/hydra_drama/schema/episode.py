@@ -17,6 +17,15 @@ AudioMode = Literal[
 
 ContinuityMode = Literal["fresh_anchor", "bounded_carry"]
 
+MusicMood = Literal[
+    "tragic_piano",
+    "warm_acoustic",
+    "dark_suspense",
+    "crisis_thriller",
+    "emotional_hook",
+    "silent_tension",
+]
+
 DEFAULT_SPARK_FX_BAN = (
     "decorative gold sparks, starbursts, lightning arcs, magic particles, glowing embers, "
     "glowing lines, light streaks on clothing, neon fabric patterns, lens flare burn, yellow flash, "
@@ -210,6 +219,27 @@ class ShotSpec(BaseModel):
         return ", ".join(seen)
 
 
+class MusicCueSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    start_shot_id: str
+    end_shot_id: str
+    mood: MusicMood = "warm_acoustic"
+    prompt: str = Field(
+        default="",
+        description="English instrumental style/BPM/key tags for ACE-Step 1.5 when no local stem overrides",
+    )
+    fade_in_sec: float = Field(default=0.6, ge=0.0, le=5.0)
+    fade_out_sec: float = Field(default=1.0, ge=0.0, le=6.0)
+    hard_cut_out: bool = Field(
+        default=False,
+        description="Abrupt dramatic stop at end of cue (e.g. crash impact) without slow fade-out",
+    )
+    gain_db: float = Field(default=0.0, ge=-24.0, le=12.0)
+    audio_path: str | None = None
+
+
 class HydraEpisodeSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -221,6 +251,7 @@ class HydraEpisodeSpec(BaseModel):
     characters: dict[str, CharacterSpec] = Field(default_factory=dict)
     scenes: dict[str, SceneSpec] = Field(default_factory=dict)
     shots: list[ShotSpec] = Field(default_factory=list)
+    music_cues: list[MusicCueSpec] = Field(default_factory=list)
     import_warnings: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -245,10 +276,20 @@ class HydraEpisodeSpec(BaseModel):
                     raise ValueError(
                         f"Shot {shot.id} turn {turn.index} references unknown speaker_id={turn.speaker_id!r}"
                     )
+        shot_order = {shot.id: i for i, shot in enumerate(self.shots)}
         for shot in self.shots:
             if shot.carry_from_shot_id and shot.carry_from_shot_id not in seen_ids:
                 raise ValueError(
                     f"Shot {shot.id} carry_from_shot_id={shot.carry_from_shot_id!r} does not exist in episode"
+                )
+        for cue in self.music_cues:
+            if cue.start_shot_id not in shot_order or cue.end_shot_id not in shot_order:
+                raise ValueError(
+                    f"MusicCue {cue.id} references unknown shot range {cue.start_shot_id}..{cue.end_shot_id}"
+                )
+            if shot_order[cue.start_shot_id] > shot_order[cue.end_shot_id]:
+                raise ValueError(
+                    f"MusicCue {cue.id} has start_shot_id={cue.start_shot_id} after end_shot_id={cue.end_shot_id}"
                 )
         return self
 
