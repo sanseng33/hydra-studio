@@ -32,6 +32,10 @@ _MACRO_PORE_RE = re.compile(
     r"visible\s+pores|fine\s+vellus\s+(?:peach\s+fuzz|hair)",
     re.IGNORECASE,
 )
+_WIDE_SHOT_MICRO_FACE_RE = re.compile(
+    r"一滴眼泪顺着[^，。；]*滑落|眼角渗出泪珠|顺着苍白脸颊滑落|长睫[^，。；]*|睫毛[^，。；]*|"
+    r"瞳孔(?:猛然|剧烈|骤)?(?:收缩|缩)|眉头随话语层层拧紧|下颌紧绷|轻微眨眼|自然眨眼",
+)
 
 ZOOM_CREEP_NEGATIVE_BAN = (
     ", camera zoom in, dolly in, camera push-in, creeping zoom into face, sudden close-up crop, "
@@ -65,6 +69,16 @@ def _filter_macro_skin_terms(desc: str, framing: str) -> str:
     cleaned = re.sub(r"(?:自然真实肤质[与和、，,\s]*)+", "自然真实肤质，", cleaned)
     cleaned = re.sub(r"，\s*，", "，", cleaned)
     return cleaned.strip(" ，,")
+
+
+def _filter_wide_shot_micro_face_cues(action_text: str, framing: str) -> str:
+    """On non-closeup (`ls`/`fs`/`ms`/`mcu`) shots, replace microscopic eyelash/teardrop/pupil cues
+    with body/posture acting so H3 does not dolly into a facial close-up to render tiny organ details."""
+    if framing in ("ecu", "cu"):
+        return action_text
+    cleaned = _WIDE_SHOT_MICRO_FACE_RE.sub("神态自然微变", action_text)
+    cleaned = re.sub(r"(?:神态自然微变[，、\s]*)+", "神态自然微变，", cleaned)
+    return cleaned.strip(" ，")
 
 
 def _distribute_blocking_across_turns(blocking: str, n_turns: int) -> list[str]:
@@ -225,18 +239,20 @@ def compile_h3_omniref_prompt(
             lang = _language_tag_for_line(turn.text)
             line_clean = _sanitize_spoken_line_for_d_tag(turn.text)
             emo_hint = f"带着{turn.emotion}的神态，" if turn.emotion else ""
-            co_action = (
+            co_action = _filter_wide_shot_micro_face_cues(
                 turn.concurrent_action.strip(" 。")
                 if turn.concurrent_action.strip()
-                else f"{fallback_beats[pos]}，说话同时伴随自然的头颈微转、眉眼情绪变化与重心微动"
+                else f"{fallback_beats[pos]}，说话同时伴随自然的头颈微转与身体重心微动",
+                shot.framing,
             )
 
             other_subjs = [no for cid, no in subject_map.items() if cid != turn.speaker_id]
             if other_subjs:
-                react_desc = (
+                react_desc = _filter_wide_shot_micro_face_cues(
                     turn.listener_reaction.strip(" 。")
                     if turn.listener_reaction.strip()
-                    else f"<Subject {other_subjs[0]}>目光注视<Subject {subj_no}>或手边物件，做出细微眼神与呼吸回应，双唇自然闭合"
+                    else f"<Subject {other_subjs[0]}>目光注视<Subject {subj_no}>或手边物件，做出自然姿态与呼吸回应，双唇自然闭合",
+                    shot.framing,
                 )
                 listener_clause = f"（与此同时{react_desc}）"
             else:
@@ -265,13 +281,15 @@ def compile_h3_omniref_prompt(
         action_body = "；".join(timeline_beats) + "。"
         soundscape = "自然松弛的真实现场同期戏剧对白、细微衣物摩擦与环境底噪，无任何播音腔念白或多余杂音。"
     elif mode == "offscreen_vo":
-        action_body = f"0.00s–{grid_sec:.2f}s：{shot.blocking_and_action}。" + (
-            "画面内角色双唇自然闭合不说话，伴随真实呼吸起伏与细腻眼神微表情。" if subject_map else ""
+        vo_act = _filter_wide_shot_micro_face_cues(shot.blocking_and_action, shot.framing)
+        action_body = f"0.00s–{grid_sec:.2f}s：（机位画幅固定不推近）{vo_act}。" + (
+            "画面内角色双唇自然闭合不说话，保持<Picture 1>同等画幅比例伴随真实呼吸起伏。" if subject_map else ""
         )
         soundscape = "安静克制的室内外自然环境声，画面内无人开口说话。"
     else:
+        sil_act = _filter_wide_shot_micro_face_cues(shot.blocking_and_action, shot.framing)
         mouth_note = "角色双唇自然闭合不说话，肢体动作连贯松弛真实。" if subject_map else ""
-        action_body = f"0.00s–{grid_sec:.2f}s：{shot.blocking_and_action}。{mouth_note}"
+        action_body = f"0.00s–{grid_sec:.2f}s：（机位画幅固定不推近）{sil_act}。{mouth_note}"
         soundscape = "真实克制的自然环境声效，无任何说话人声。"
 
     triggers_prefix = ""
