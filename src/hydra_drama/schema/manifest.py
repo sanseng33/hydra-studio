@@ -10,7 +10,15 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-StageName = Literal["s0_assets", "s2_speech", "s3_keyframe", "s4_render", "s5_qa", "s6_master"]
+StageName = Literal[
+    "s0_assets",
+    "s2_speech",
+    "s3_keyframe",
+    "s3_tail_anchor",
+    "s4_render",
+    "s5_qa",
+    "s6_master",
+]
 StageStatus = Literal["pending", "ok", "failed", "skipped"]
 
 

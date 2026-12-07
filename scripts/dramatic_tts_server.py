@@ -31,6 +31,7 @@ from fastapi import FastAPI, Response
 from pydantic import BaseModel
 
 _FEMALE_RE = re.compile(r"女|姐|妹|护|薇|周|female|woman|girl|nurse", re.IGNORECASE)
+_SPOKEN_CHAR_RE = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9]+")
 
 # Canonical studio actor voice blueprints (100% standard Putonghua, zero dialect drift)
 CHARACTER_VOICE_BLUEPRINTS: dict[str, tuple[str, str]] = {
@@ -98,6 +99,7 @@ class DramaticActingEngine:
 
         self._qwen_vd: Any = None
         self._index_tts: Any = None
+        self._whisper: Any = None
 
     def load(self) -> None:
         if self.engine == "cuda":
@@ -141,16 +143,79 @@ class DramaticActingEngine:
     def _load_mlx(self) -> None:
         from mlx_audio.tts.utils import load_model
 
-        vd_id = os.environ.get(
-            "HYDRA_MLX_VD_MODEL", "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-8bit"
+        vox_id = os.environ.get("HYDRA_MLX_VOXCPM2_MODEL", "")
+        default_local = Path(
+            "/Users/chengshuo/.gemini/antigravity-cli/brain/0598957d-f689-48cd-8351-21be820b7cea/scratch/models/VoxCPM2-8bit"
         )
-        idx_id = os.environ.get("HYDRA_MLX_INDEXTTS_MODEL", "mlx-community/index-tts2-mlx")
-        print(f"[DramaticTTS] Loading Apple M5 MLX VoiceDesign: {vd_id} ...", flush=True)
-        self._qwen_vd = load_model(vd_id)
-        print(f"[DramaticTTS] Loading Apple M5 MLX IndexTTS-2: {idx_id} ...", flush=True)
-        self._index_tts = load_model(idx_id)
+        if not vox_id:
+            vox_id = (
+                str(default_local)
+                if (default_local / "model.safetensors").exists()
+                else "mlx-community/VoxCPM2-8bit"
+            )
+        print(f"[DramaticTTS] Loading Apple Silicon MLX VoxCPM2-8bit (48kHz): {vox_id} ...", flush=True)
+        self._qwen_vd = load_model(vox_id)
+        self._index_tts = None
+        self._init_whisper_guard()
 
-    def _synthesize_voicedesign(self, text: str, instruct: str, out_wav: Path) -> Path:
+    def _init_whisper_guard(self) -> None:
+        try:
+            from faster_whisper import WhisperModel
+
+            snap_root = (
+                Path.home()
+                / ".cache/huggingface/hub/models--Systran--faster-whisper-base/snapshots"
+            )
+            snaps = sorted(snap_root.glob("*")) if snap_root.exists() else []
+            model_arg = str(snaps[-1]) if snaps else "base"
+            self._whisper = WhisperModel(model_arg, device="cpu", compute_type="int8")
+            print("[DramaticTTS] Faster-Whisper word-boundary tail guard active.", flush=True)
+        except (ImportError, OSError, RuntimeError) as exc:
+            print(f"[DramaticTTS] Whisper tail guard unavailable ({exc}); using energy VAD only.", flush=True)
+            self._whisper = None
+
+    def _trim_autoregressive_tail(self, pcm: np.ndarray, sr: int, text: str) -> np.ndarray:
+        """Cut trailing autoregressive breath/babble past the final recognized spoken word."""
+        if len(pcm) == 0 or self._whisper is None:
+            return pcm
+        from scipy.signal import resample_poly
+
+        arr16 = resample_poly(pcm, 16000, sr).astype(np.float32)
+        segs, _ = self._whisper.transcribe(arr16, language="zh", word_timestamps=True)
+        seg_list = list(segs)
+        if not seg_list:
+            return pcm
+        n_expected = max(1, len(_SPOKEN_CHAR_RE.findall(text)))
+        # Accumulate words/segments up to expected character budget (+35% tolerance for homophones)
+        char_budget = max(n_expected + 2, round(n_expected * 1.35))
+        seen_chars = 0
+        cutoff_sec = seg_list[-1].end
+        words_all = [w for s in seg_list for w in (s.words or [])]
+        if words_all:
+            for w in words_all:
+                w_chars = len(_SPOKEN_CHAR_RE.findall(w.word))
+                seen_chars += max(1, w_chars)
+                cutoff_sec = w.end
+                if seen_chars >= char_budget:
+                    break
+        # Keep natural 0.20s acoustic release after last word end, with smooth 40ms fade-out
+        max_end_samp = min(len(pcm), round((cutoff_sec + 0.20) * sr))
+        if max_end_samp < len(pcm) - round(0.18 * sr) and max_end_samp > round(0.25 * sr):
+            trimmed = pcm[:max_end_samp].copy()
+            fade_n = min(len(trimmed) // 4, round(0.04 * sr))
+            if fade_n > 4:
+                trimmed[-fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+            return trimmed
+        return pcm
+
+    def _synthesize_voicedesign(
+        self,
+        text: str,
+        instruct: str,
+        out_wav: Path,
+        *,
+        ref_audio: Path | None = None,
+    ) -> Path:
         if self.engine == "cuda":
             wavs, sr = self._qwen_vd.generate_voice_design(
                 text=text,
@@ -161,17 +226,24 @@ class DramaticActingEngine:
             sf.write(str(out_wav), pcm, int(sr), subtype="PCM_16")
             return out_wav
 
-        # MLX path
+        # MLX VoxCPM2 path: native 48kHz controllable voice design & controllable emotional voice cloning
+        n_units = max(2, len(_SPOKEN_CHAR_RE.findall(text)))
+        # ~6.25 patches/sec in VoxCPM2: cap tightly so short exclamations never run on
+        max_toks = max(16, n_units * 3 + 12)
         chunks: list[np.ndarray] = []
-        sr_out = 24000
+        sr_out = 48000
         for res in self._qwen_vd.generate(
             text=text,
             instruct=instruct,
-            lang_code="Chinese",
+            ref_audio=str(ref_audio) if ref_audio is not None else None,
+            cfg_value=2.15,
+            inference_timesteps=10,
+            max_tokens=max_toks,
         ):
             chunks.append(np.asarray(res.audio, dtype=np.float32).ravel())
-            sr_out = int(getattr(res, "sample_rate", 24000))
-        pcm = np.concatenate(chunks, axis=0) if chunks else np.zeros(24000, dtype=np.float32)
+            sr_out = int(getattr(res, "sample_rate", 48000))
+        pcm = np.concatenate(chunks, axis=0) if chunks else np.zeros(48000, dtype=np.float32)
+        pcm = self._trim_autoregressive_tail(pcm, sr_out, text)
         sf.write(str(out_wav), pcm, sr_out, subtype="PCM_16")
         return out_wav
 
@@ -199,56 +271,39 @@ class DramaticActingEngine:
         spk_ref, newly_minted = self.ensure_speaker_ref(req)
         actor_tag = _gender_age_actor_tag(req.speaker_id, req.persona)
 
-        # 1. Act the vivid emotional delivery reference for this exact line & emotional instruction
         emo_key = hashlib.sha256(
             f"{req.speaker_id}|{req.text}|{req.instruct_cn}".encode()
         ).hexdigest()[:14]
-        emo_wav = self.emo_dir / f"emo_{emo_key}.wav"
-        full_instruct = (
-            f"{actor_tag}，标准普通话影视实拍现场表演：{req.instruct_cn}。"
-            f"整句一气呵成自然连贯，有真实的人物气息起伏与情感重音，严禁朗诵腔与机械停顿。"
-        )
-        if not emo_wav.exists():
-            self._synthesize_voicedesign(req.text, full_instruct, emo_wav)
-
         out_wav = self.emo_dir / f"out_{emo_key}.wav"
 
-        # 2. Fuse locked character vocal timbre (`spk_ref`) + vivid emotional contour (`emo_wav`) via IndexTTS-2
-        if self.engine == "cuda" and not isinstance(self._index_tts, tuple):
-            self._index_tts.infer(
-                spk_audio_prompt=str(spk_ref),
-                text=req.text,
-                output_path=str(out_wav),
-                emo_audio_prompt=str(emo_wav),
-                emo_alpha=float(req.emo_alpha),
-                use_random=False,
-            )
-        elif self.engine == "mlx" and self._index_tts is not None:
-            chunks: list[np.ndarray] = []
-            sr_out = 24000
-            gen_kwargs: dict[str, Any] = {
-                "text": req.text,
-                "ref_audio": str(spk_ref),
-            }
-            # Pass disentangled emotion audio prompt if supported by mlx_audio's IndexTTS2 model
-            import inspect
-
-            sig = inspect.signature(self._index_tts.generate)
-            if "emo_ref_audio" in sig.parameters:
-                gen_kwargs["emo_ref_audio"] = str(emo_wav)
-            elif "emo_audio_prompt" in sig.parameters:
-                gen_kwargs["emo_audio_prompt"] = str(emo_wav)
-            if "emo_alpha" in sig.parameters:
-                gen_kwargs["emo_alpha"] = float(req.emo_alpha)
-
-            for res in self._index_tts.generate(**gen_kwargs):
-                chunks.append(np.asarray(res.audio, dtype=np.float32).ravel())
-                sr_out = int(getattr(res, "sample_rate", 24000))
-            pcm = np.concatenate(chunks, axis=0) if chunks else np.zeros(24000, dtype=np.float32)
-            sf.write(str(out_wav), pcm, sr_out, subtype="PCM_16")
+        if self.engine == "mlx":
+            # VoxCPM2 native controllable voice cloning: `ref_audio` locks speaker timbre + `instruct` drives acting!
+            if not out_wav.exists():
+                self._synthesize_voicedesign(
+                    req.text,
+                    req.instruct_cn,
+                    out_wav,
+                    ref_audio=spk_ref,
+                )
         else:
-            # Fallback: use `emo_wav` directly if single-stage
-            out_wav = emo_wav
+            emo_wav = self.emo_dir / f"emo_{emo_key}.wav"
+            full_instruct = (
+                f"{actor_tag}，标准普通话影视实拍现场表演：{req.instruct_cn}。"
+                f"整句一气呵成自然连贯，有真实的人物气息起伏与情感重音，严禁朗诵腔与机械停顿。"
+            )
+            if not emo_wav.exists():
+                self._synthesize_voicedesign(req.text, full_instruct, emo_wav)
+            if not isinstance(self._index_tts, tuple) and self._index_tts is not None:
+                self._index_tts.infer(
+                    spk_audio_prompt=str(spk_ref),
+                    text=req.text,
+                    output_path=str(out_wav),
+                    emo_audio_prompt=str(emo_wav),
+                    emo_alpha=float(req.emo_alpha),
+                    use_random=False,
+                )
+            else:
+                out_wav = emo_wav
 
         wav_bytes = out_wav.read_bytes()
         minted_bytes = spk_ref.read_bytes() if newly_minted else None
@@ -262,13 +317,19 @@ def create_app(engine_inst: DramaticActingEngine) -> FastAPI:
     def health() -> dict[str, str]:
         return {"status": "ok", "engine": engine_inst.engine}
 
+    @app.get("/voice/{speaker_id}")
+    async def get_voice_ref(speaker_id: str) -> Response:
+        ref_p = engine_inst.voices_dir / f"{speaker_id}_ref.wav"
+        if not ref_p.exists():
+            return Response(status_code=404)
+        return Response(content=ref_p.read_bytes(), media_type="audio/wav")
+
     @app.post("/synthesize")
-    def synthesize(req: SynthesizeRequest) -> Response:
+    async def synthesize(req: SynthesizeRequest) -> Response:
         wav_bytes, minted_ref = engine_inst.synthesize(req)
         headers: dict[str, str] = {}
         if minted_ref is not None:
-            headers["X-Voice-Ref-B64"] = base64.b64encode(minted_ref).decode("ascii")
-        # Validate readable WAV
+            headers["X-Voice-Minted"] = "1"
         with sf.SoundFile(io.BytesIO(wav_bytes)) as f:
             headers["X-Audio-Duration"] = f"{len(f) / float(f.samplerate):.4f}"
         return Response(content=wav_bytes, media_type="audio/wav", headers=headers)

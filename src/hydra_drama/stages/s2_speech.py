@@ -202,7 +202,7 @@ def calibrate_dramatic_speaking_rate(
         return clean_wav, dur_sec
 
     target_mid = 0.5 * (acting_plan.target_cps_min + acting_plan.target_cps_max)
-    tempo = max(0.86, min(1.38, target_mid / max(raw_cps, 0.5)))
+    tempo = max(0.74, min(1.38, target_mid / max(raw_cps, 0.5)))
     if abs(tempo - 1.0) < 0.04:
         return clean_wav, dur_sec
 
@@ -555,11 +555,13 @@ def _synthesize_dramatic_http_take(
     resp.raise_for_status()
     raw_out = takes_dir / f"{shot_id}_t{turn.index}_dramatic_raw.wav"
     raw_out.write_bytes(resp.content)
-    # Also cache returned voiceprint if voicebank didn't have it yet
-    returned_ref_b64 = resp.headers.get("X-Voice-Ref-B64")
-    if returned_ref_b64 and not ref_wav_path.exists():
-        ref_wav_path.parent.mkdir(parents=True, exist_ok=True)
-        ref_wav_path.write_bytes(base64.b64decode(returned_ref_b64))
+    # Fetch and cache newly minted canonical voiceprint into local voicebank
+    if resp.headers.get("X-Voice-Minted") == "1" and not ref_wav_path.exists():
+        base_api = endpoint.removesuffix("/synthesize")
+        v_resp = httpx.get(f"{base_api}/voice/{canonical_spk}", timeout=30.0)
+        if v_resp.status_code == 200 and len(v_resp.content) > 1024:
+            ref_wav_path.parent.mkdir(parents=True, exist_ok=True)
+            ref_wav_path.write_bytes(v_resp.content)
 
     pcm_wav = _ensure_pcm_wav(raw_out, takes_dir / f"{shot_id}_t{turn.index}_pcm.wav", sample_rate)
     arr, sr = read_wav_float32(pcm_wav)
