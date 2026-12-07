@@ -52,14 +52,32 @@ class ComfyHttpClient:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    def _request_with_retry(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        last_exc: Exception | None = None
+        for attempt in range(self.cfg.max_retries + 2):
+            try:
+                resp = self._http.request(method, url, **kwargs)
+                if resp.status_code in (502, 503, 504) and attempt < self.cfg.max_retries + 1:
+                    time.sleep(min(8.0, 1.5 * (attempt + 1)))
+                    continue
+                return resp
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt >= self.cfg.max_retries + 1:
+                    raise
+                time.sleep(min(8.0, 1.5 * (attempt + 1)))
+        if last_exc:
+            raise last_exc
+        raise ComfyExecutionError(f"HTTP request failed after retries: {method} {url}")
+
     def get_system_stats(self) -> dict[str, Any]:
-        resp = self._http.get("/system_stats")
+        resp = self._request_with_retry("GET", "/system_stats")
         resp.raise_for_status()
         return resp.json()
 
     def get_object_info(self, node_class: str | None = None) -> dict[str, Any]:
         endpoint = f"/object_info/{node_class}" if node_class else "/object_info"
-        resp = self._http.get(endpoint)
+        resp = self._request_with_retry("GET", endpoint)
         resp.raise_for_status()
         return resp.json()
 
@@ -90,16 +108,28 @@ class ComfyHttpClient:
         remote_filename = f"{digest}{ext}"
         mime = mimetypes.guess_type(src.name)[0] or "application/octet-stream"
 
-        with src.open("rb") as fh:
-            resp = self._http.post(
-                "/upload/image",
-                files={"image": (remote_filename, fh, mime)},
-                data={
-                    "type": "input",
-                    "subfolder": subfolder,
-                    "overwrite": "true" if overwrite else "false",
-                },
-            )
+        raw_bytes = src.read_bytes()
+        resp: httpx.Response | None = None
+        for attempt in range(self.cfg.max_retries + 2):
+            try:
+                resp = self._http.post(
+                    "/upload/image",
+                    files={"image": (remote_filename, raw_bytes, mime)},
+                    data={
+                        "type": "input",
+                        "subfolder": subfolder,
+                        "overwrite": "true" if overwrite else "false",
+                    },
+                )
+                if resp.status_code in (502, 503, 504) and attempt < self.cfg.max_retries + 1:
+                    time.sleep(min(8.0, 1.5 * (attempt + 1)))
+                    continue
+                break
+            except httpx.TransportError:
+                if attempt >= self.cfg.max_retries + 1:
+                    raise
+                time.sleep(min(8.0, 1.5 * (attempt + 1)))
+        assert resp is not None
         resp.raise_for_status()
         payload = resp.json()
         returned_sub = str(payload.get("subfolder") or "").strip("/\\")
