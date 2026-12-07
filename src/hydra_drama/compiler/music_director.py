@@ -63,7 +63,9 @@ def infer_shot_sfx_cues(shot: ShotSpec) -> list[str]:
         return list(shot.sfx_cues)
     blob = f"{shot.scene_id} {shot.blocking_and_action} {shot.emotion}".lower()
     cues: list[str] = []
-    if any(k in blob for k in ("重症", "监护", "病床", "icu")):
+    if any(k in blob for k in ("重症", "监护", "病床", "icu")) and not any(
+        ex in blob for ex in ("走廊", "corridor", "后街", "车内")
+    ):
         cues.append("icu_monitor")
     if any(k in blob for k in ("放下手中茶盏", "搁回", "茶盏")):
         cues.append("teacup_set")
