@@ -49,13 +49,9 @@ h3:
   audio_guide_mode: "timeline_lock"
   realism_loras:
     - name: "h3-realism-people-t2v-i2v-r2v.safetensors"
-      strength: 0.75
+      strength: 0.72
       trigger_word: "r34l1sm"
       closeup_only: false
-    - name: "minimax-h3-facial-realism-closeup-cp2000.safetensors"
-      strength: 0.28
-      trigger_word: "Facial Realism"
-      closeup_only: true
   latent_upscale:
     enabled: true
     model_name: "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"

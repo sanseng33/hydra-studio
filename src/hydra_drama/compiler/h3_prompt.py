@@ -1,14 +1,16 @@
 """MiniMax H3 Official Multi-Modal `<Subject N>` + `<Picture 1>` + `<Audio 1>` + `<d>` Compiler.
 
-Eliminates both "babbling meta-words" AND "stiff passport-stare teleprompter acting":
+Enforces four core production invariants:
 1. Pure Keyframe I2VA by default (`ref_card_char_ids=set()`): binds `<Subject 1..2>` directly to
-   their natural in-scene posture inside `<Picture 1>` (4.2MP Stage 3 keyframe), avoiding frontal
-   Stage 0 mugshot `<Picture 2..3>` cards that magnetically pull actors into staring at the lens;
-2. Action-Through-Dialogue (`边演边说`) choreography: distributes physical business, prop handling,
-   head micro-turns, and active listener reactions *across* the speaking `[start..end]s` windows
-   rather than cramming all movement into `0.00–0.35s` and freezing during speech;
-3. Strict Cinema Fourth-Wall & 180-Degree Eye-Line Rule: enforces interpersonal gaze (2-shot) or
-   20–35 deg off-lens gaze (1-shot), banning direct lens staring in both positive & NAG prompts;
+   `<Picture 1>` without frontal Stage 0 mugshot `<Picture 2..3>` cards;
+2. Strict Framing-Scale & Focal-Length Lock (`防突然推进/缓慢怼脸`):
+   - Never emits a conflicting Stage-4 framing label (`面部特写` / `中景`) when `<Picture 1>` already
+     defines the exact shot composition;
+   - Locks constant focal length and subject-to-frame scale (`定焦稳固机位`) and bans `zoom in / dolly in`
+     in NAG negative conditioning whenever `camera_move` does not explicitly request a push/pull;
+   - Gates macro skin words (`visible pores / vellus hair / 毛孔绒毛`) strictly to `ecu` shots so medium
+     and full shots are never pulled into facial close-ups to render cheek pores;
+3. Action-Through-Dialogue (`边演边说`) choreography & Cinema Fourth-Wall off-axis eye-lines;
 4. Explicit `<d>[Language] ...</d>` speech tokens (`151669`/`151670`) locked to Stage 2 windows.
 """
 
@@ -23,6 +25,18 @@ from ..workflows.keyframe_qwen2511 import FRAMING_CN_LABELS
 
 _HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _CLAUSE_SPLIT_RE = re.compile(r"[，；;]+")
+_INTENTIONAL_ZOOM_RE = re.compile(r"推|拉|变焦|靠近|zoom|dolly\s*in|push\s*in|pull\s*back", re.IGNORECASE)
+_MACRO_PORE_RE = re.compile(
+    r"(?:近看可见)?(?:细腻|细微|细小|粗大|真实)?毛孔(?:纹理|皮肤)?|(?:面颊|嘴角)?(?:极细|细)?绒毛|"
+    r"with\s+(?:natural\s+)?(?:visible|fine)\s+pores(?:\s+and\s+fine\s+vellus\s+hair)?|"
+    r"visible\s+pores|fine\s+vellus\s+(?:peach\s+fuzz|hair)",
+    re.IGNORECASE,
+)
+
+ZOOM_CREEP_NEGATIVE_BAN = (
+    ", camera zoom in, dolly in, camera push-in, creeping zoom into face, sudden close-up crop, "
+    "extreme facial macro, focal length drift, 镜头推近, 缓慢拉近脸部特写, 突然怼脸放大, 景别跳切"
+)
 
 
 @dataclass(frozen=True)
@@ -41,6 +55,16 @@ def _sanitize_spoken_line_for_d_tag(text: str) -> str:
     cleaned = text.replace("“", "").replace("”", "").replace('"', "").replace("「", "").replace("」", "")
     cleaned = cleaned.replace("……", "，").replace("...", ", ").replace("——", "，").replace("--", ", ")
     return cleaned.strip()
+
+
+def _filter_macro_skin_terms(desc: str, framing: str) -> str:
+    """Strip extreme macro pore/vellus-hair words on non-ECU shots so DiT doesn't zoom in to draw pores."""
+    if framing == "ecu":
+        return desc
+    cleaned = _MACRO_PORE_RE.sub("自然真实肤质", desc)
+    cleaned = re.sub(r"(?:自然真实肤质[与和、，,\s]*)+", "自然真实肤质，", cleaned)
+    cleaned = re.sub(r"，\s*，", "，", cleaned)
+    return cleaned.strip(" ，,")
 
 
 def _distribute_blocking_across_turns(blocking: str, n_turns: int) -> list[str]:
@@ -79,24 +103,35 @@ def compile_h3_omniref_prompt(
     attach_audio = mode in ("onscreen_dialogue", "alternating_dialogue")
     grid_sec = shot.timeline.grid_duration_sec
     card_ids = ref_card_char_ids if ref_card_char_ids is not None else set()
+    allow_zoom = bool(_INTENTIONAL_ZOOM_RE.search(shot.camera_move))
 
     subject_map: dict[str, int] = {}
     subj_def_lines = [
-        f"<Picture 1> is the opening cinema frame of [Shot 1] in {scene.label} ({scene.environment_anchor})."
+        f"<Picture 1> is the exact master composition frame of [Shot 1] in {scene.label} ({scene.environment_anchor})."
     ]
-    retention_lines = [
-        (
-            "<Picture 1> ([Shot 1] opening frame): scene_and_actors_preserved - start directly from <Picture 1>'s "
-            "exact actors, wardrobe, lighting, and spatial blocking, letting their body posture, head angles, and "
-            "eye-lines evolve fluidly and naturally throughout the take (never snapping to a frontal mugshot pose)."
-        )
-    ]
+    if allow_zoom:
+        retention_lines = [
+            (
+                "<Picture 1> ([Shot 1] opening frame): scene_and_actors_preserved - start directly from <Picture 1>'s "
+                "exact actors, wardrobe, lighting, and spatial blocking, evolving their posture and eye-lines fluidly."
+            )
+        ]
+    else:
+        retention_lines = [
+            (
+                "<Picture 1> ([Shot 1] master frame): framing_scale_and_actors_locked - strictly maintain <Picture 1>'s "
+                "exact camera distance, focal length, subject-to-frame size ratio, furniture/room visible area, and "
+                "actor identities from 0.00s to the final frame (zero camera zoom-in, zero dolly push-in, zero re-cropping "
+                "into a tight facial close-up)."
+            )
+        ]
 
     next_pic_slot = 2
     for idx, char in enumerate(characters_on_screen[:2], start=1):
         subject_map[char.id] = idx
         is_hidden = char.id in shot.hidden_face_ids
-        app = char.appearance_description(shot.framing, hidden_face=is_hidden)
+        raw_app = char.appearance_description(shot.framing, hidden_face=is_hidden)
+        app = _filter_macro_skin_terms(raw_app, shot.framing)
         if char.id in card_ids:
             pic_idx = next_pic_slot
             next_pic_slot += 1
@@ -122,9 +157,9 @@ def compile_h3_omniref_prompt(
                     f"<Subject {idx}>（{char.display_name}，the actor already shown in <Picture 1>）：{app}。"
                 )
             retention_lines.append(
-                f"<Subject {idx}>（{char.display_name}，in <Picture 1>）: natural_in_scene_acting - "
-                "preserve exact facial identity and outfit from <Picture 1> with organic head movement, blinking, "
-                "breathing shoulder motion, and natural off-camera dramatic eye-line."
+                f"<Subject {idx}>（{char.display_name}，in <Picture 1>）: natural_in_place_acting - "
+                "keep the actor at the exact same camera distance and body scale as <Picture 1>, performing natural "
+                "head turns, blinks, breathing, and hand/prop interactions without the camera zooming toward their face."
             )
 
     if attach_audio:
@@ -132,14 +167,25 @@ def compile_h3_omniref_prompt(
             "<Audio 1>: fully_copy - synchronize vocal timbre, emotional prosody, breath pauses, and natural lip/jaw articulation."
         )
 
-    framing_label = FRAMING_CN_LABELS[shot.framing]
     light_str = scene.lighting_rig.primary_light
     if shot.lighting_override:
         light_str = f"{light_str}，{shot.lighting_override}"
 
-    cam_move = shot.camera_move
-    if cam_move == "固定机位" and characters_on_screen and shot.framing != "empty":
-        cam_move = "克制自然的肩扛微呼吸感机位"
+    if allow_zoom:
+        cam_clause = f"运镜采用{shot.camera_move}"
+        scale_clause = f"景别为{FRAMING_CN_LABELS[shot.framing]}"
+    else:
+        if shot.camera_move in ("固定机位", ""):
+            cam_clause = "采用三脚架定焦固定机位（摄影机焦距、物距与画幅边界全程固定不动，绝不推镜或放大人物脸部）"
+        else:
+            # Strip misleading "跟拍" which H3 interprets as dolly-tracking into the speaker's face
+            clean_move = shot.camera_move.replace("跟拍", "定焦微呼吸感")
+            cam_clause = f"运镜为{clean_move}（仅限原地轻微机位呼吸感，摄影机焦距与人物占画幅比例全程恒定，绝不向前推近）"
+        scale_clause = (
+            f"景别为{FRAMING_CN_LABELS[shot.framing]}"
+            if card_ids
+            else "全程严格保持与<Picture 1>完全一致的景别画幅比例与环境露出范围"
+        )
 
     if shot.eyeline_target:
         eyeline_rule = f"视线调度：{shot.eyeline_target}（严守第四面墙，绝不直视摄影机镜头）。"
@@ -151,8 +197,8 @@ def compile_h3_omniref_prompt(
         eyeline_rule = ""
 
     visual_header = (
-        f"[Shot 1] 竖屏9:16真人实拍电影感单镜头，自<Picture 1>流畅展开。景别为{framing_label}，"
-        f"{shot.camera_angle}，运镜采用{cam_move}。场景位于{scene.environment_anchor}，{light_str}。{eyeline_rule}"
+        f"[Shot 1] 竖屏9:16真人实拍电影感单镜头，自<Picture 1>自然延续。{scale_clause}，"
+        f"{shot.camera_angle}，{cam_clause}。场景位于{scene.environment_anchor}，{light_str}。{eyeline_rule}"
     )
 
     if attach_audio:
@@ -169,7 +215,7 @@ def compile_h3_omniref_prompt(
         if first_start > 0.08:
             lead_speaker = subject_map[onscreen_turns[0].speaker_id]
             timeline_beats.append(
-                f"0.00s–{first_start:.2f}s：承接<Picture 1>姿态，<Subject {lead_speaker}>眼神微动投向目标、胸腔自然轻吸气起势"
+                f"0.00s–{first_start:.2f}s：保持<Picture 1>机位景别不变，<Subject {lead_speaker}>眼神微动投向目标、胸腔自然轻吸气起势"
             )
 
         for pos, turn in enumerate(onscreen_turns):
@@ -201,7 +247,7 @@ def compile_h3_omniref_prompt(
             else:
                 speech_clause = "边做动作边跟随<Audio 1>节奏自然说话"
             timeline_beats.append(
-                f"{st:.2f}s–{en:.2f}s：<Subject {subj_no}>{emo_hint}{co_action}，{speech_clause}{listener_clause}"
+                f"{st:.2f}s–{en:.2f}s：（机位画幅固定不推近）<Subject {subj_no}>{emo_hint}{co_action}，{speech_clause}{listener_clause}"
             )
 
             if pos + 1 < len(onscreen_turns):
@@ -214,7 +260,7 @@ def compile_h3_omniref_prompt(
         last_end = onscreen_turns[-1].resolved_end_sec or grid_sec
         if grid_sec - last_end > 0.08:
             timeline_beats.append(
-                f"{last_end:.2f}s–{grid_sec:.2f}s：话音落下后双唇自然收拢，眼神保留未尽情绪余韵与轻微呼吸起伏"
+                f"{last_end:.2f}s–{grid_sec:.2f}s：话音落下后保持原景别不推镜，双唇自然收拢，眼神保留情绪余韵"
             )
         action_body = "；".join(timeline_beats) + "。"
         soundscape = "自然松弛的真实现场同期戏剧对白、细微衣物摩擦与环境底噪，无任何播音腔念白或多余杂音。"
@@ -234,14 +280,26 @@ def compile_h3_omniref_prompt(
         if uniq:
             triggers_prefix = ", ".join(uniq) + ". "
 
+    skin_clause_en = (
+        "matte unretouched skin texture with visible pores and fine vellus hair"
+        if shot.framing == "ecu"
+        else "natural matte unretouched human skin tone with zero plastic shine or beauty-filter smoothing"
+    )
+    lock_clause_en = (
+        ""
+        if allow_zoom
+        else "Locked constant focal length and fixed camera distance matching <Picture 1> from start to finish "
+        "(strictly NO camera zoom-in, NO dolly push-in, NO creeping into facial close-up). "
+    )
+
     if cinematic_realism:
         realism_tail = (
-            "Single continuous unbroken camera take from start to finish with zero internal jump cuts and strict "
-            "fourth-wall eye-lines (actors NEVER look into the camera lens). "
-            "Shot on ARRI Alexa Mini LF with Cooke S4 35mm T2.0 prime lens, Kodak Vision3 500T film stock. "
-            "Natural candid live-action performance with organic head turns, natural blinks, breathing shoulder motion, "
-            "and tactile prop interaction; matte unretouched skin texture with visible pores and fine vellus hair; "
-            "washed natural fabric weave; authentic room contact shadows and directional light falloff."
+            f"Single continuous unbroken camera take with zero internal jump cuts and strict fourth-wall eye-lines "
+            f"(actors NEVER look into the camera lens). {lock_clause_en}"
+            f"Shot on ARRI Alexa Mini LF with Cooke S4 35mm prime lens, Kodak Vision3 500T film stock. "
+            f"Natural candid live-action performance with organic head turns, natural blinks, breathing shoulder motion, "
+            f"and tactile prop interaction; {skin_clause_en}; washed natural fabric weave; authentic room contact shadows "
+            f"and directional light falloff."
         )
         extra_neg = (
             ", looking at camera, staring into lens, passport photo pose, news anchor stare, stiff talking head, "
@@ -250,8 +308,10 @@ def compile_h3_omniref_prompt(
             "直视镜头, 盯着摄像机, 证件照站桩, 僵硬播音念稿, 磨皮塑料感, 油光满面, 3D样板间效果图"
         )
     else:
-        realism_tail = "真人实拍自然肢体表演与真实肤质纹理，严守第四面墙不看镜头，纯色净版服装面料，光影稳定连续。"
+        realism_tail = f"{lock_clause_en}真人实拍自然肢体表演与亚光真实肤色，严守第四面墙不看镜头，纯色净版服装面料，光影稳定连续。"
         extra_neg = ""
+
+    zoom_neg = "" if allow_zoom else ZOOM_CREEP_NEGATIVE_BAN
 
     positive = (
         "subject_definitions:\n"
@@ -267,7 +327,7 @@ def compile_h3_omniref_prompt(
     )
     return CompiledH3Prompt(
         positive_prompt=positive,
-        negative_prompt=shot.compiled_negative_prompt() + extra_neg,
+        negative_prompt=shot.compiled_negative_prompt() + extra_neg + zoom_neg,
         attach_ref_audio=attach_audio,
         subject_slot_map=subject_map,
     )

@@ -12,9 +12,20 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..schema.assets import CharacterSpec, SceneSpec, ViewType
+from ..schema.assets import CharacterSpec, FramingType, SceneSpec, ViewType
 from ..schema.episode import ShotSpec
 from .keyframe_qwen2511 import FRAMING_CN_LABELS
+
+FRAMING_EN_SPECS: dict[FramingType, str] = {
+    "ecu": "extreme macro close-up tightly framing eyes and nose bridge",
+    "cu": "collarbone-and-shoulders-up close-up portrait (chest, waist, and hands below chest strictly out of frame)",
+    "mcu": "mid-chest-up medium close-up (cropped cleanly at mid-chest/ribcage, waist and legs out of frame)",
+    "ms": "waist-up standard medium shot (cropped cleanly at waist/hip level, legs and shoes strictly out of frame)",
+    "mfs": "knee-up medium full shot (cropped around knees)",
+    "fs": "head-to-toe full-body shot showing complete standing/seated figure",
+    "ws": "wide environmental establishing shot with small human figures in spacious room/landscape",
+    "empty": "empty architectural/environmental shot with zero human figures",
+}
 
 PHOTO_VIEW_DIRECTIVES: dict[ViewType, str] = {
     "closeup_front": (
@@ -217,6 +228,7 @@ def build_h3_image_keyframe_workflow(
     filename_prefix: str,
 ) -> dict[str, Any]:
     framing_desc = FRAMING_CN_LABELS[shot.framing]
+    framing_en = FRAMING_EN_SPECS[shot.framing]
     light_clause = scene.lighting_rig.primary_light
     if shot.lighting_override:
         light_clause = f"{light_clause}, {shot.lighting_override}"
@@ -224,7 +236,7 @@ def build_h3_image_keyframe_workflow(
     refs = [plate_remote]
     if not char_refs_remote:
         prompt = (
-            f"Edit <Picture 1> into a vertical 9:16 live-action 35mm cinema frame ({framing_desc}, {shot.camera_angle}). "
+            f"Edit <Picture 1> into a vertical 9:16 live-action 35mm cinema frame ({framing_en}; {framing_desc}, {shot.camera_angle}). "
             f"Scene action & staging: {shot.blocking_and_action}. Lighting: {light_clause}. {ANTI_CGI_ROOM_EN}"
         )
     else:
@@ -254,13 +266,23 @@ def build_h3_image_keyframe_workflow(
                 "Eye-line & fourth-wall rule: actor's eye-line is directed 20-35 degrees off-camera toward an "
                 "off-screen scene partner or prop, strictly NEVER staring straight into the camera lens."
             )
+        skin_cloth_en = (
+            ANTI_PLASTIC_SKIN_AND_CLOTH_EN
+            if shot.framing in ("ecu", "cu")
+            else (
+                "Shot on 35mm Kodak Vision3 500T film with Cooke S4 35mm lens. Authentic unretouched matte human skin "
+                "tone with zero oily plastic shine or beauty-filter smoothing; garments show tangible washed cotton/wool "
+                "weave and natural creases, plain unbranded fabric with zero logos, zero text, zero watermarks."
+            )
+        )
         prompt = (
-            f"Vertical 9:16 live-action 35mm film still in the exact location of <Picture 1> ({framing_desc}, {shot.camera_angle}). "
+            f"Vertical 9:16 live-action 35mm film still in the exact location of <Picture 1>. "
+            f"Strict framing & crop: {framing_en} ({framing_desc}, {shot.camera_angle}). "
             f"In <Picture 1>'s space, {joined}. Candid mid-action staging: {shot.blocking_and_action}, "
             f"lips naturally closed or subtly poised before speaking. {gaze_rule} "
             f"Relight skin and clothing physically to match <Picture 1>'s directional environment light ({light_clause}) "
             f"with authentic contact shadows and ambient occlusion where subjects touch furniture. "
-            f"{ANTI_PLASTIC_SKIN_AND_CLOTH_EN}"
+            f"{skin_cloth_en}"
         )
 
     return _build_h3_image_graph(

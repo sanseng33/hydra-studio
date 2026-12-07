@@ -378,3 +378,43 @@ def test_expressive_speech_prosody_and_news_anchor_ban() -> None:
     )
     assert panic_p.rate_pct > calm_p.rate_pct
     assert panic_p.clause_gap_sec < calm_p.clause_gap_sec
+
+
+def test_anti_zoom_framing_lock_and_macro_pore_filtering() -> None:
+    scene, _, c2 = _sample_scene_and_cast()
+    c_pore = CharacterSpec(
+        id="c_pore",
+        display_name="林薇",
+        face_hair_anchor="20岁女大学生，近看可见细腻真实毛孔与面颊极细绒毛，零磨皮",
+        upper_garment_anchor="燕麦色针织开衫",
+    )
+    tcfg = TimelineConfig()
+
+    ms_shot = solve_shot_timeline(
+        ShotSpec(
+            id="s1-2",
+            shot_no=2,
+            scene_id="sc_night",
+            framing="ms",
+            camera_move="固定机位",
+            character_ids=["c_pore", "c2"],
+            blocking_and_action="两人隔桌递过水杯交谈",
+            seed=12,
+            dialogue_turns=[DialogueTurn(index=0, speaker_id="c_pore", text="先喝水吧。")],
+        ),
+        tcfg,
+        measured_takes={0: 1.2},
+    )
+    comp_ms = compile_h3_omniref_prompt(ms_shot, scene, [c_pore, c2], cinematic_realism=True)
+    # Must strip macro pore/vellus words on MS so video DiT doesn't zoom into cheeks!
+    assert "毛孔" not in comp_ms.positive_prompt
+    assert "绒毛" not in comp_ms.positive_prompt
+    assert "visible pores" not in comp_ms.positive_prompt
+    assert "framing_scale_and_actors_locked" in comp_ms.positive_prompt
+    assert "Locked constant focal length" in comp_ms.positive_prompt
+    assert "camera zoom in" in comp_ms.negative_prompt
+
+    # True ECU shot retains macro pore detail
+    ecu_shot = ms_shot.model_copy(update={"framing": "ecu"})
+    comp_ecu = compile_h3_omniref_prompt(ecu_shot, scene, [c_pore], cinematic_realism=True)
+    assert "visible pores" in comp_ecu.positive_prompt
