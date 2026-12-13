@@ -59,19 +59,49 @@ _CLAUSE_KEEP_PUNCT_RE = re.compile(r"[^，,；;！？!?…—]+[，,；;！？!?
 _SPOKEN_UNIT_RE = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9]+")
 
 
-# IndexTTS-2 official 8-dim emotion vector order:
-# [happy, angry, sad, afraid, disgusted, melancholic, surprised, calm]
+# IndexTTS-2 official 8-dim emotion direction vectors (unit-scale before `emo_alpha` & `max_sum` clamp):
+# Order: [happy, angry, sad, afraid, disgusted, melancholic, surprised, calm]
+# CRITICAL IndexTTS-2 invariant (verified in `indextts/infer_v2.py` L570):
+#   `emovec = sum(w_i * E_i) + (1 - sum(w)) * E_spk`
+# `infer()` does NOT auto-call `normalize_emo_vec` and ignores `emo_alpha` when `emo_vector` is passed!
+# Therefore if `sum(w) > 1.0`, `(1 - sum(w))` becomes NEGATIVE and pushes the model into extreme shouting!
+# Calibrated film-acting targets keep `sum(effective_w) in [0.22, 0.44]` for normal drama dialogue
+# (preserving 56%–78% natural speaker baseline) and `[0.55, 0.76]` ONLY for extreme sob/crisis beats.
+INDEXTTS2_EMO_BIAS: tuple[float, ...] = (0.9375, 0.875, 1.0, 1.0, 0.9375, 0.9375, 0.6875, 0.5625)
+
 EMO_CATEGORY_VECTORS: dict[str, tuple[float, float, float, float, float, float, float, float]] = {
-    "panic_scream": (0.0, 0.25, 0.20, 0.90, 0.0, 0.0, 0.35, 0.0),
-    "urgent_command": (0.0, 0.55, 0.0, 0.35, 0.0, 0.0, 0.20, 0.0),
-    "urgent_plea": (0.0, 0.10, 0.72, 0.45, 0.0, 0.25, 0.0, 0.0),
-    "angry_firm": (0.0, 0.85, 0.0, 0.0, 0.35, 0.0, 0.0, 0.0),
-    "cheerful_bright": (0.85, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.10),
-    "tragic_sob": (0.0, 0.0, 0.88, 0.15, 0.0, 0.55, 0.0, 0.0),
-    "cold_menace": (0.0, 0.38, 0.0, 0.0, 0.62, 0.25, 0.0, 0.15),
-    "intimate_murmur": (0.0, 0.0, 0.35, 0.0, 0.0, 0.65, 0.0, 0.20),
-    "warm_gentle": (0.35, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.50),
+    "panic_scream": (0.0, 0.16, 0.10, 0.58, 0.0, 0.0, 0.22, 0.0),
+    "urgent_command": (0.0, 0.34, 0.0, 0.22, 0.0, 0.0, 0.12, 0.0),
+    "urgent_plea": (0.0, 0.06, 0.48, 0.28, 0.0, 0.14, 0.0, 0.0),
+    "worried_ask": (0.0, 0.0, 0.36, 0.22, 0.0, 0.14, 0.0, 0.0),
+    "angry_firm": (0.0, 0.52, 0.0, 0.0, 0.22, 0.0, 0.0, 0.0),
+    "cheerful_bright": (0.62, 0.0, 0.0, 0.0, 0.0, 0.0, 0.16, 0.0),
+    "tragic_sob": (0.0, 0.0, 0.58, 0.08, 0.0, 0.28, 0.0, 0.0),
+    "cold_menace": (0.0, 0.14, 0.0, 0.0, 0.42, 0.22, 0.0, 0.0),
+    "intimate_murmur": (0.0, 0.0, 0.22, 0.0, 0.0, 0.42, 0.0, 0.0),
+    "warm_gentle": (0.46, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
 }
+
+
+def scale_indextts2_emo_vector(
+    raw_vec: tuple[float, ...] | list[float],
+    emo_alpha: float,
+    *,
+    max_sum: float = 0.78,
+    apply_bias: bool = True,
+) -> tuple[float, float, float, float, float, float, float, float]:
+    """Scale raw 8-dim emotion direction by `emo_alpha` and clamp strictly inside convex hull (`sum <= max_sum`)."""
+    alpha = max(0.0, min(1.0, float(emo_alpha)))
+    vec = [max(0.0, float(v)) * alpha for v in raw_vec[:8]]
+    while len(vec) < 8:
+        vec.append(0.0)
+    if apply_bias:
+        vec = [v * b for v, b in zip(vec, INDEXTTS2_EMO_BIAS, strict=True)]
+    total = sum(vec)
+    if total > max_sum and total > 0.0:
+        factor = max_sum / total
+        vec = [v * factor for v in vec]
+    return tuple(round(v, 4) for v in vec)  # type: ignore[return-value]
 
 
 @dataclass(frozen=True)
@@ -82,6 +112,7 @@ class DramaticActingPlan:
     target_cps_max: float
     emo_alpha: float
     emo_vector: tuple[float, float, float, float, float, float, float, float] = (
+        0.22,
         0.0,
         0.0,
         0.0,
@@ -89,12 +120,16 @@ class DramaticActingPlan:
         0.0,
         0.0,
         0.0,
-        0.5,
     )
 
 
-def resolve_emo_vector(emo_category: str) -> tuple[float, float, float, float, float, float, float, float]:
-    return EMO_CATEGORY_VECTORS.get(emo_category, EMO_CATEGORY_VECTORS["warm_gentle"])
+def resolve_emo_vector(
+    emo_category: str,
+    *,
+    emo_alpha: float = 0.55,
+) -> tuple[float, float, float, float, float, float, float, float]:
+    base = EMO_CATEGORY_VECTORS.get(emo_category, EMO_CATEGORY_VECTORS["warm_gentle"])
+    return scale_indextts2_emo_vector(base, emo_alpha)
 
 
 def compile_dramatic_acting_direction(
@@ -105,84 +140,103 @@ def compile_dramatic_acting_direction(
     """Compile rich acting instruction and target Mandarin short-drama speaking rate (chars/sec)."""
     emo = f"{turn.emotion} {turn.delivery} {turn.text}".lower()
     if any(k in emo for k in ("惊恐", "哭喊", "尖叫", "绝望喊", "抓紧", "panic", "scream")):
+        alpha = 0.76
         return DramaticActingPlan(
             emo_category="panic_scream",
             instruct_cn="极度惊恐危急地失声疾呼哭喊，气息剧烈紧绷带颤音与破音感，语速极快急促有力",
             target_cps_min=5.2,
             target_cps_max=6.6,
-            emo_alpha=0.92,
-            emo_vector=EMO_CATEGORY_VECTORS["panic_scream"],
+            emo_alpha=alpha,
+            emo_vector=resolve_emo_vector("panic_scream", emo_alpha=alpha),
         )
     if any(k in emo for k in ("严厉", "急喊", "果断", "干脆", "紧迫", "警觉", "低喝", "站住", "立刻", "马上去")):
+        alpha = 0.62
         return DramaticActingPlan(
             emo_category="urgent_command",
             instruct_cn="在紧急现场果断干脆、语速紧凑急促有力地发号施令或警觉喝问，重音利落绝不拖沓",
             target_cps_min=5.1,
             target_cps_max=6.4,
-            emo_alpha=0.86,
-            emo_vector=EMO_CATEGORY_VECTORS["urgent_command"],
+            emo_alpha=alpha,
+            emo_vector=resolve_emo_vector("urgent_command", emo_alpha=alpha),
+        )
+    if any(k in emo for k in ("关切", "担忧", "急事", "出什么事", "询问")):
+        alpha = 0.52
+        return DramaticActingPlan(
+            emo_category="worried_ask",
+            instruct_cn="居家实拍克制轻声地带着担忧与关切轻问，语气真实柔和贴近日常对话，绝不大喊大叫",
+            target_cps_min=4.5,
+            target_cps_max=5.5,
+            emo_alpha=alpha,
+            emo_vector=resolve_emo_vector("worried_ask", emo_alpha=alpha),
         )
     if any(k in emo for k in ("焦灼", "急促", "沉痛", "呼唤", "醒过来", "千万别放弃")):
+        alpha = 0.66
         return DramaticActingPlan(
             emo_category="urgent_plea",
-            instruct_cn="情绪焦灼紧迫又饱含深情与痛惜，气息急促带轻微颤抖，语速紧凑充满感染力",
+            instruct_cn="情绪焦灼紧迫又饱含深情与痛惜，气息急促带轻微颤抖，克制而充满感染力",
             target_cps_min=5.0,
             target_cps_max=6.0,
-            emo_alpha=0.88,
-            emo_vector=EMO_CATEGORY_VECTORS["urgent_plea"],
+            emo_alpha=alpha,
+            emo_vector=resolve_emo_vector("urgent_plea", emo_alpha=alpha),
         )
     if any(k in emo for k in ("严词", "回绝", "愤怒", "怒斥", "绝不会碰")):
+        alpha = 0.54
         return DramaticActingPlan(
             emo_category="angry_firm",
-            instruct_cn="神情冷峻威严、压抑怒火铿锵有力地严词回绝，句尾重音掷地有声充满正气",
+            instruct_cn="神情冷峻威严、压住怒火沉稳有力地严词回绝，低沉克制掷地有声，绝不嘶吼大喊",
             target_cps_min=4.7,
             target_cps_max=5.6,
-            emo_alpha=0.84,
-            emo_vector=EMO_CATEGORY_VECTORS["angry_firm"],
+            emo_alpha=alpha,
+            emo_vector=resolve_emo_vector("angry_firm", emo_alpha=alpha),
         )
     if any(k in emo for k in ("兴奋", "雀跃", "欢快", "开心", "海边")):
+        alpha = 0.55
         return DramaticActingPlan(
             emo_category="cheerful_bright",
-            instruct_cn="充满阳光朝气与兴奋雀跃的笑意，语调自然上扬、节奏轻快灵动",
+            instruct_cn="自然充满阳光朝气与轻快笑意，语调自然上扬、节奏松弛灵动",
             target_cps_min=5.1,
             target_cps_max=6.1,
-            emo_alpha=0.82,
-            emo_vector=EMO_CATEGORY_VECTORS["cheerful_bright"],
+            emo_alpha=alpha,
+            emo_vector=resolve_emo_vector("cheerful_bright", emo_alpha=alpha),
         )
     if any(k in emo for k in ("悲怆", "凄楚", "哽咽", "悲伤", "哀伤", "碎在路上", "好冷")):
+        alpha = 0.64
         return DramaticActingPlan(
             emo_category="tragic_sob",
-            instruct_cn="悲痛欲绝、嗓音微颤带着压抑哽咽的哭腔与脆弱呼吸气声轻声倾诉，充满破碎感",
+            instruct_cn="克制悲痛、嗓音微颤带着压抑哽咽与脆弱呼吸气声轻声倾诉，真实破碎感",
             target_cps_min=3.8,
             target_cps_max=4.6,
-            emo_alpha=0.90,
-            emo_vector=EMO_CATEGORY_VECTORS["tragic_sob"],
+            emo_alpha=alpha,
+            emo_vector=resolve_emo_vector("tragic_sob", emo_alpha=alpha),
         )
     if any(k in emo for k in ("阴冷", "威胁", "狠辣", "杀", "活口", "小心刹车", "低语", "敷衍")):
+        alpha = 0.52
         return DramaticActingPlan(
             emo_category="cold_menace",
-            instruct_cn="压低嗓音，用阴冷残忍、暗藏杀机与危险压迫感的低沉气声冷冷开口",
+            instruct_cn="压低嗓音、漫不经心带着阴冷蔑视与危险压迫感的低沉气声冷冷开口，绝不高声喊叫",
             target_cps_min=4.1,
             target_cps_max=4.9,
-            emo_alpha=0.85,
-            emo_vector=EMO_CATEGORY_VECTORS["cold_menace"],
+            emo_alpha=alpha,
+            emo_vector=resolve_emo_vector("cold_menace", emo_alpha=alpha),
         )
     if any(k in emo for k in ("深情", "轻喃", "熟悉", "inner_monologue")):
+        alpha = 0.52
         return DramaticActingPlan(
             emo_category="intimate_murmur",
             instruct_cn="带着细腻颤动的心绪与恍惚深情的轻柔气声低喃，呼吸自然贴耳",
             target_cps_min=4.1,
             target_cps_max=4.9,
-            emo_alpha=0.80,
-            emo_vector=EMO_CATEGORY_VECTORS["intimate_murmur"],
+            emo_alpha=alpha,
+            emo_vector=resolve_emo_vector("intimate_murmur", emo_alpha=alpha),
         )
+    alpha = 0.48
     return DramaticActingPlan(
         emo_category="warm_gentle",
         instruct_cn="自然松弛的真人影视实拍生活化口语，带着温和真挚的情感温度与真实气口，严禁播音朗诵腔",
         target_cps_min=4.7,
         target_cps_max=5.6,
-        emo_alpha=0.75,
-        emo_vector=EMO_CATEGORY_VECTORS["warm_gentle"],
+        emo_alpha=alpha,
+        emo_vector=resolve_emo_vector("warm_gentle", emo_alpha=alpha),
     )
 
 
@@ -844,8 +898,8 @@ def run_stage2_speech(
                         instruct_cn=sub_dir.instruct_cn,
                         target_cps_min=sub_dir.target_cps_min,
                         target_cps_max=sub_dir.target_cps_max,
-                        emo_alpha=sub_dir.emo_alpha,
-                        emo_vector=resolve_emo_vector(sub_dir.emo_category),
+                        emo_alpha=min(sub_dir.emo_alpha, 0.72),
+                        emo_vector=resolve_emo_vector(sub_dir.emo_category, emo_alpha=min(sub_dir.emo_alpha, 0.72)),
                     )
                     if sub_dir
                     else None

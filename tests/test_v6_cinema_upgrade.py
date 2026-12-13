@@ -19,6 +19,8 @@ from hydra_drama.stages.s2_speech import (
     EMO_CATEGORY_VECTORS,
     _synthesize_dramatic_http_take,
     compile_dramatic_acting_direction,
+    resolve_emo_vector,
+    scale_indextts2_emo_vector,
 )
 from hydra_drama.stages.s6_master import (
     build_episode_master_wav,
@@ -164,8 +166,10 @@ def test_indextts2_emo_vector_and_preserve_natural_pauses_skip_dsp_flattening(tm
     )
     plan = compile_dramatic_acting_direction(turn, None, MagicMock(description=""))
     assert plan.emo_category == "cold_menace"
-    assert list(plan.emo_vector) == list(EMO_CATEGORY_VECTORS["cold_menace"])
+    assert list(plan.emo_vector) == list(resolve_emo_vector("cold_menace", emo_alpha=plan.emo_alpha))
     assert len(plan.emo_vector) == 8
+    # Convex-hull safety: restrained dramatic dialogue MUST stay well below 0.78 (no shouting extrapolation!)
+    assert 0.20 <= sum(plan.emo_vector) <= 0.48
 
     takes_dir = tmp_path / "takes"
     takes_dir.mkdir(parents=True, exist_ok=True)
@@ -186,7 +190,7 @@ def test_indextts2_emo_vector_and_preserve_natural_pauses_skip_dsp_flattening(tm
             preserve_natural_pauses=True,
         )
 
-    assert captured_payload["emo_vector"] == list(EMO_CATEGORY_VECTORS["cold_menace"])
+    assert captured_payload["emo_vector"] == list(plan.emo_vector)
     assert captured_payload["emo_mode"] == "auto"
     # Full 0.8 + 0.32 + 0.9 = 2.02s duration MUST be preserved intact (neither 110ms pause-chopped nor atempo-squeezed!)
     assert 1.95 <= dur <= 2.08
@@ -276,6 +280,23 @@ def test_v6_pilot_spec_prompts_respect_motivated_camera_and_physical_eyelines() 
         # Every shot MUST enforce natural follow-through instead of snapping off-axis into empty void
         assert "不突然僵硬" in compiled.positive_prompt
         assert compiled.attach_ref_audio is True
+
+
+def test_indextts2_all_emotion_vectors_stay_inside_convex_hull_no_shouting() -> None:
+    # Verify EVERY emotion category keeps `sum(emo_vector) <= 0.78` so `(1 - sum(w)) > 0` in IndexTTS-2!
+    for cat in EMO_CATEGORY_VECTORS:
+        v = resolve_emo_vector(cat, emo_alpha=0.80)
+        assert sum(v) <= 0.78 + 1e-4, f"{cat} exceeded convex hull: sum={sum(v)}"
+
+    # Extreme overflow input must be clamped cleanly <= 0.78
+    clamped = scale_indextts2_emo_vector([0.0, 0.9, 0.0, 0.0, 0.6, 0.0, 0.0, 0.0], emo_alpha=1.0)
+    assert sum(clamped) <= 0.78 + 1e-4
+
+    # Normal domestic worried question (`爸，公司是不是出什么急事了？`) must route to restrained `worried_ask`
+    q_turn = DialogueTurn(index=0, speaker_id="c_linwei", text="爸，公司是不是出什么急事了？", emotion="焦灼关切")
+    q_plan = compile_dramatic_acting_direction(q_turn, None, MagicMock(description=""))
+    assert q_plan.emo_category == "worried_ask"
+    assert sum(q_plan.emo_vector) <= 0.45
 
 
 def test_default_legacy_config_still_compatible() -> None:

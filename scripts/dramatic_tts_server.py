@@ -66,18 +66,23 @@ CHARACTER_VOICE_BLUEPRINTS: dict[str, tuple[str, str]] = {
 }
 
 
-# IndexTTS-2 official 8-dim emotion vector order:
-# [happy, angry, sad, afraid, disgusted, melancholic, surprised, calm]
+# IndexTTS-2 official 8-dim emotion vectors (`[happy, angry, sad, afraid, disgusted, melancholic, surprised, calm]`).
+# IMPORTANT: `IndexTTS2.infer` computes `emovec = sum(w_i * E_i) + (1 - sum(w)) * E_spk` WITHOUT calling
+# `normalize_emo_vec` and ignores `emo_alpha` when `emo_vector` is provided! Always clamp `sum(w) <= 0.78`
+# so `(1 - sum(w))` stays strictly positive (preventing shouting/extrapolation)!
+INDEXTTS2_EMO_BIAS: list[float] = [0.9375, 0.875, 1.0, 1.0, 0.9375, 0.9375, 0.6875, 0.5625]
+
 EMO_CATEGORY_VECTORS: dict[str, list[float]] = {
-    "panic_scream": [0.0, 0.25, 0.20, 0.90, 0.0, 0.0, 0.35, 0.0],
-    "urgent_command": [0.0, 0.55, 0.0, 0.35, 0.0, 0.0, 0.20, 0.0],
-    "urgent_plea": [0.0, 0.10, 0.72, 0.45, 0.0, 0.25, 0.0, 0.0],
-    "angry_firm": [0.0, 0.85, 0.0, 0.0, 0.35, 0.0, 0.0, 0.0],
-    "cheerful_bright": [0.85, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.10],
-    "tragic_sob": [0.0, 0.0, 0.88, 0.15, 0.0, 0.55, 0.0, 0.0],
-    "cold_menace": [0.0, 0.38, 0.0, 0.0, 0.62, 0.25, 0.0, 0.15],
-    "intimate_murmur": [0.0, 0.0, 0.35, 0.0, 0.0, 0.65, 0.0, 0.20],
-    "warm_gentle": [0.35, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.50],
+    "panic_scream": [0.0, 0.12, 0.08, 0.44, 0.0, 0.0, 0.11, 0.0],
+    "urgent_command": [0.0, 0.18, 0.0, 0.14, 0.0, 0.0, 0.05, 0.0],
+    "urgent_plea": [0.0, 0.04, 0.32, 0.18, 0.0, 0.09, 0.0, 0.0],
+    "worried_ask": [0.0, 0.0, 0.19, 0.11, 0.0, 0.07, 0.0, 0.0],
+    "angry_firm": [0.0, 0.25, 0.0, 0.0, 0.11, 0.0, 0.0, 0.0],
+    "cheerful_bright": [0.32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.06, 0.0],
+    "tragic_sob": [0.0, 0.0, 0.37, 0.05, 0.0, 0.17, 0.0, 0.0],
+    "cold_menace": [0.0, 0.06, 0.0, 0.0, 0.20, 0.11, 0.0, 0.0],
+    "intimate_murmur": [0.0, 0.0, 0.11, 0.0, 0.0, 0.20, 0.0, 0.0],
+    "warm_gentle": [0.21, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
 }
 
 
@@ -297,8 +302,15 @@ class DramaticActingEngine:
 
     def _resolve_emo_vector(self, req: SynthesizeRequest) -> list[float]:
         if req.emo_vector and len(req.emo_vector) == 8:
-            return [max(0.0, min(1.0, float(x))) for x in req.emo_vector]
-        return list(EMO_CATEGORY_VECTORS.get(req.emo_category, EMO_CATEGORY_VECTORS["warm_gentle"]))
+            vec = [max(0.0, min(1.0, float(x))) for x in req.emo_vector]
+        else:
+            vec = list(EMO_CATEGORY_VECTORS.get(req.emo_category, EMO_CATEGORY_VECTORS["warm_gentle"]))
+        # Hard convex-hull safety cap (`sum <= 0.78`) so `(1 - sum(w))` NEVER goes negative in IndexTTS-2!
+        total = sum(vec)
+        if total > 0.78:
+            scale = 0.78 / total
+            vec = [round(v * scale, 4) for v in vec]
+        return vec
 
     def synthesize(self, req: SynthesizeRequest) -> tuple[bytes, bytes | None, str]:
         spk_ref, newly_minted = self.ensure_speaker_ref(req)
