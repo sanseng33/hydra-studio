@@ -105,10 +105,13 @@ class SpeechConfig(BaseModel):
     backend: Literal["auto", "dramatic_http", "comfy_t8", "openai_tts", "edge_expressive"] = "auto"
     dramatic_api_url: str | None = None
     voicebank_dir: str = "assets/voices"
+    emo_refs_dir: str = "assets/emo_refs"
+    indextts_emo_mode: Literal["auto", "emo_ref", "emo_vector", "voicedesign_transfer"] = "auto"
     openai_model: str = "gpt-4o-mini-tts"
     clause_breath_pause: bool = False
     base_clause_gap_sec: float = Field(default=0.10, ge=0.0, le=0.8)
     calibrate_speaking_rate: bool = True
+    preserve_natural_pauses: bool = False
 
 
 class H3EngineConfig(BaseModel):
@@ -134,6 +137,7 @@ class H3EngineConfig(BaseModel):
     cinematic_realism_prompt: bool = False
     attach_character_ref_cards: bool = False
     lock_tail_frame_scale: bool = True
+    visual_guide_mode: Literal["none", "opening_only", "dual_bookend"] = "opening_only"
     audio_guide_mode: Literal["timeline_lock", "voice_timbre_act"] = "timeline_lock"
     realism_loras: list[RealismLoraSpec] = Field(default_factory=list)
     latent_upscale: LatentUpscaleConfig = Field(default_factory=LatentUpscaleConfig)
@@ -192,6 +196,11 @@ class MasterConfig(BaseModel):
     film_grain_strength: float = Field(default=0.0, ge=0.0, le=20.0)
     highlight_rolloff: bool = False
     export_srt: bool = True
+    auto_trim_dead_tails: bool = False
+    default_trim_head_sec: float = Field(default=0.0, ge=0.0, le=1.5)
+    default_post_speech_hold_sec: float = Field(default=0.35, ge=0.05, le=2.0)
+    enable_jl_cuts: bool = False
+    default_j_cut_sec: float = Field(default=0.30, ge=0.0, le=1.2)
 
 
 class HydraConfig(BaseModel):

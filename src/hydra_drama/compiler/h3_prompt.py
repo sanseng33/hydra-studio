@@ -202,11 +202,17 @@ def compile_h3_omniref_prompt(
         )
 
     if shot.eyeline_target:
-        eyeline_rule = f"视线调度：{shot.eyeline_target}（严守第四面墙，绝不直视摄影机镜头）。"
+        eyeline_rule = (
+            f"视线调度：{shot.eyeline_target}（视线始终锚定在该真实物理目标上，台词结束后顺着情绪自然呼吸收尾，绝不突然僵硬甩头看向无关空处，绝不看镜头）。"
+        )
     elif len(characters_on_screen) >= 2:
-        eyeline_rule = "视线调度：角色目光始终在彼此眉眼或手中道具之间自然流转交流，严守第四面墙，绝不转头直视摄影机镜头。"
+        eyeline_rule = (
+            "视线调度：角色目光始终在彼此眉眼或手中道具之间自然流转交流，台词结束后目光自然留在对方脸上，绝不突然偏头看无关空处或镜头。"
+        )
     elif len(characters_on_screen) == 1:
-        eyeline_rule = "视线调度：角色目光始终投向画外对手或现场物件（偏离摄影机光轴20至35度），严守第四面墙，绝不死盯镜头。"
+        eyeline_rule = (
+            "视线调度：角色目光始终锁定画内道具或固定方位的画外对手方向，台词结束后目光自然沉静收回或轻眨眼延续情绪，绝不僵硬甩头看向无关方向或镜头。"
+        )
     else:
         eyeline_rule = ""
 
@@ -214,6 +220,8 @@ def compile_h3_omniref_prompt(
         f"[Shot 1] 竖屏9:16真人实拍电影感单镜头，自<Picture 1>自然延续。{scale_clause}，"
         f"{shot.camera_angle}，{cam_clause}。场景位于{scene.environment_anchor}，{light_str}。{eyeline_rule}"
     )
+
+    beat_cam_prefix = "" if allow_zoom else "（机位画幅固定不推近）"
 
     if attach_audio:
         onscreen_turns = [
@@ -229,7 +237,7 @@ def compile_h3_omniref_prompt(
         if first_start > 0.08:
             lead_speaker = subject_map[onscreen_turns[0].speaker_id]
             timeline_beats.append(
-                f"0.00s–{first_start:.2f}s：保持<Picture 1>机位景别不变，<Subject {lead_speaker}>眼神微动投向目标、胸腔自然轻吸气起势"
+                f"0.00s–{first_start:.2f}s：<Subject {lead_speaker}>承接画面动作自然起势、呼吸起伏，目光锁定注视目标"
             )
 
         for pos, turn in enumerate(onscreen_turns):
@@ -263,7 +271,7 @@ def compile_h3_omniref_prompt(
             else:
                 speech_clause = "边做动作边跟随<Audio 1>节奏自然说话"
             timeline_beats.append(
-                f"{st:.2f}s–{en:.2f}s：（机位画幅固定不推近）<Subject {subj_no}>{emo_hint}{co_action}，{speech_clause}{listener_clause}"
+                f"{st:.2f}s–{en:.2f}s：{beat_cam_prefix}<Subject {subj_no}>{emo_hint}{co_action}，{speech_clause}{listener_clause}"
             )
 
             if pos + 1 < len(onscreen_turns):
@@ -275,21 +283,22 @@ def compile_h3_omniref_prompt(
 
         last_end = onscreen_turns[-1].resolved_end_sec or grid_sec
         if grid_sec - last_end > 0.08:
+            tail_scale_note = "" if allow_zoom else "保持原景别不推镜，"
             timeline_beats.append(
-                f"{last_end:.2f}s–{grid_sec:.2f}s：话音落下后保持原景别不推镜，双唇自然收拢，眼神保留情绪余韵"
+                f"{last_end:.2f}s–{grid_sec:.2f}s：话音落下后{tail_scale_note}双唇自然收拢，沿着动作惯性与视线目标自然呼吸延续余韵，不突然僵硬偏头看向空处"
             )
         action_body = "；".join(timeline_beats) + "。"
         soundscape = "自然松弛的真实现场同期戏剧对白、细微衣物摩擦与环境底噪，无任何播音腔念白或多余杂音。"
     elif mode == "offscreen_vo":
         vo_act = _filter_wide_shot_micro_face_cues(shot.blocking_and_action, shot.framing)
-        action_body = f"0.00s–{grid_sec:.2f}s：（机位画幅固定不推近）{vo_act}。" + (
-            "画面内角色双唇自然闭合不说话，保持<Picture 1>同等画幅比例伴随真实呼吸起伏。" if subject_map else ""
+        action_body = f"0.00s–{grid_sec:.2f}s：{beat_cam_prefix}{vo_act}。" + (
+            "画面内角色双唇自然闭合不说话，伴随真实呼吸起伏与自然视线过渡。" if subject_map else ""
         )
         soundscape = "安静克制的室内外自然环境声，画面内无人开口说话。"
     else:
         sil_act = _filter_wide_shot_micro_face_cues(shot.blocking_and_action, shot.framing)
         mouth_note = "角色双唇自然闭合不说话，肢体动作连贯松弛真实。" if subject_map else ""
-        action_body = f"0.00s–{grid_sec:.2f}s：（机位画幅固定不推近）{sil_act}。{mouth_note}"
+        action_body = f"0.00s–{grid_sec:.2f}s：{beat_cam_prefix}{sil_act}。{mouth_note}"
         soundscape = "真实克制的自然环境声效，无任何说话人声。"
 
     triggers_prefix = ""
@@ -330,6 +339,11 @@ def compile_h3_omniref_prompt(
         extra_neg = ""
 
     zoom_neg = "" if allow_zoom else ZOOM_CREEP_NEGATIVE_BAN
+    empty_face_neg = (
+        ", human face, floating face, upside down face, person, portrait, 人脸, 倒立人像, 人物闯入"
+        if (shot.framing == "empty" and not shot.character_ids)
+        else ""
+    )
 
     positive = (
         "subject_definitions:\n"
@@ -345,7 +359,7 @@ def compile_h3_omniref_prompt(
     )
     return CompiledH3Prompt(
         positive_prompt=positive,
-        negative_prompt=shot.compiled_negative_prompt() + extra_neg + zoom_neg,
+        negative_prompt=shot.compiled_negative_prompt() + extra_neg + zoom_neg + empty_face_neg,
         attach_ref_audio=attach_audio,
         subject_slot_map=subject_map,
     )

@@ -59,6 +59,21 @@ _CLAUSE_KEEP_PUNCT_RE = re.compile(r"[^，,；;！？!?…—]+[，,；;！？!?
 _SPOKEN_UNIT_RE = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9]+")
 
 
+# IndexTTS-2 official 8-dim emotion vector order:
+# [happy, angry, sad, afraid, disgusted, melancholic, surprised, calm]
+EMO_CATEGORY_VECTORS: dict[str, tuple[float, float, float, float, float, float, float, float]] = {
+    "panic_scream": (0.0, 0.25, 0.20, 0.90, 0.0, 0.0, 0.35, 0.0),
+    "urgent_command": (0.0, 0.55, 0.0, 0.35, 0.0, 0.0, 0.20, 0.0),
+    "urgent_plea": (0.0, 0.10, 0.72, 0.45, 0.0, 0.25, 0.0, 0.0),
+    "angry_firm": (0.0, 0.85, 0.0, 0.0, 0.35, 0.0, 0.0, 0.0),
+    "cheerful_bright": (0.85, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.10),
+    "tragic_sob": (0.0, 0.0, 0.88, 0.15, 0.0, 0.55, 0.0, 0.0),
+    "cold_menace": (0.0, 0.38, 0.0, 0.0, 0.62, 0.25, 0.0, 0.15),
+    "intimate_murmur": (0.0, 0.0, 0.35, 0.0, 0.0, 0.65, 0.0, 0.20),
+    "warm_gentle": (0.35, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.50),
+}
+
+
 @dataclass(frozen=True)
 class DramaticActingPlan:
     emo_category: str
@@ -66,6 +81,20 @@ class DramaticActingPlan:
     target_cps_min: float
     target_cps_max: float
     emo_alpha: float
+    emo_vector: tuple[float, float, float, float, float, float, float, float] = (
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.5,
+    )
+
+
+def resolve_emo_vector(emo_category: str) -> tuple[float, float, float, float, float, float, float, float]:
+    return EMO_CATEGORY_VECTORS.get(emo_category, EMO_CATEGORY_VECTORS["warm_gentle"])
 
 
 def compile_dramatic_acting_direction(
@@ -82,6 +111,7 @@ def compile_dramatic_acting_direction(
             target_cps_min=5.2,
             target_cps_max=6.6,
             emo_alpha=0.92,
+            emo_vector=EMO_CATEGORY_VECTORS["panic_scream"],
         )
     if any(k in emo for k in ("严厉", "急喊", "果断", "干脆", "紧迫", "警觉", "低喝", "站住", "立刻", "马上去")):
         return DramaticActingPlan(
@@ -90,6 +120,7 @@ def compile_dramatic_acting_direction(
             target_cps_min=5.1,
             target_cps_max=6.4,
             emo_alpha=0.86,
+            emo_vector=EMO_CATEGORY_VECTORS["urgent_command"],
         )
     if any(k in emo for k in ("焦灼", "急促", "沉痛", "呼唤", "醒过来", "千万别放弃")):
         return DramaticActingPlan(
@@ -98,6 +129,7 @@ def compile_dramatic_acting_direction(
             target_cps_min=5.0,
             target_cps_max=6.0,
             emo_alpha=0.88,
+            emo_vector=EMO_CATEGORY_VECTORS["urgent_plea"],
         )
     if any(k in emo for k in ("严词", "回绝", "愤怒", "怒斥", "绝不会碰")):
         return DramaticActingPlan(
@@ -106,6 +138,7 @@ def compile_dramatic_acting_direction(
             target_cps_min=4.7,
             target_cps_max=5.6,
             emo_alpha=0.84,
+            emo_vector=EMO_CATEGORY_VECTORS["angry_firm"],
         )
     if any(k in emo for k in ("兴奋", "雀跃", "欢快", "开心", "海边")):
         return DramaticActingPlan(
@@ -114,6 +147,7 @@ def compile_dramatic_acting_direction(
             target_cps_min=5.1,
             target_cps_max=6.1,
             emo_alpha=0.82,
+            emo_vector=EMO_CATEGORY_VECTORS["cheerful_bright"],
         )
     if any(k in emo for k in ("悲怆", "凄楚", "哽咽", "悲伤", "哀伤", "碎在路上", "好冷")):
         return DramaticActingPlan(
@@ -122,6 +156,7 @@ def compile_dramatic_acting_direction(
             target_cps_min=3.8,
             target_cps_max=4.6,
             emo_alpha=0.90,
+            emo_vector=EMO_CATEGORY_VECTORS["tragic_sob"],
         )
     if any(k in emo for k in ("阴冷", "威胁", "狠辣", "杀", "活口", "小心刹车", "低语", "敷衍")):
         return DramaticActingPlan(
@@ -130,6 +165,7 @@ def compile_dramatic_acting_direction(
             target_cps_min=4.1,
             target_cps_max=4.9,
             emo_alpha=0.85,
+            emo_vector=EMO_CATEGORY_VECTORS["cold_menace"],
         )
     if any(k in emo for k in ("深情", "轻喃", "熟悉", "inner_monologue")):
         return DramaticActingPlan(
@@ -138,6 +174,7 @@ def compile_dramatic_acting_direction(
             target_cps_min=4.1,
             target_cps_max=4.9,
             emo_alpha=0.80,
+            emo_vector=EMO_CATEGORY_VECTORS["intimate_murmur"],
         )
     return DramaticActingPlan(
         emo_category="warm_gentle",
@@ -145,6 +182,7 @@ def compile_dramatic_acting_direction(
         target_cps_min=4.7,
         target_cps_max=5.6,
         emo_alpha=0.75,
+        emo_vector=EMO_CATEGORY_VECTORS["warm_gentle"],
     )
 
 
@@ -509,12 +547,15 @@ def _synthesize_dramatic_http_take(
     *,
     api_url: str,
     voicebank_dir: str = "assets/voices",
+    emo_refs_dir: str = "assets/emo_refs",
+    indextts_emo_mode: str = "auto",
     sample_rate: int = 32000,
     calibrate_speaking_rate: bool = True,
+    preserve_natural_pauses: bool = False,
     acting_override: DramaticActingPlan | None = None,
     paced_text_override: str | None = None,
 ) -> tuple[Path, float]:
-    """Synthesize genuine emotional acting speech via GPU Dramatic Neural TTS endpoint (IndexTTS-2 / Qwen3-TTS)."""
+    """Synthesize genuine emotional acting speech via GPU Dramatic Neural TTS endpoint (IndexTTS-2)."""
     acting_plan = acting_override or compile_dramatic_acting_direction(turn, char, voice)
     spoken_text = paced_text_override or turn.text
     vb_root = Path(voicebank_dir)
@@ -527,6 +568,11 @@ def _synthesize_dramatic_http_take(
     ref_b64: str | None = None
     if ref_wav_path.exists():
         ref_b64 = base64.b64encode(ref_wav_path.read_bytes()).decode("ascii")
+
+    emo_ref_b64: str | None = None
+    emo_ref_path = Path(emo_refs_dir) / f"{acting_plan.emo_category}.wav"
+    if emo_ref_path.exists() and emo_ref_path.stat().st_size > 1024:
+        emo_ref_b64 = base64.b64encode(emo_ref_path.read_bytes()).decode("ascii")
 
     persona = " ".join(
         filter(
@@ -552,10 +598,13 @@ def _synthesize_dramatic_http_take(
             "emo_category": acting_plan.emo_category,
             "instruct_cn": acting_plan.instruct_cn,
             "emo_alpha": acting_plan.emo_alpha,
+            "emo_vector": list(acting_plan.emo_vector),
+            "emo_mode": indextts_emo_mode,
             "target_cps_min": acting_plan.target_cps_min,
             "target_cps_max": acting_plan.target_cps_max,
             "persona": persona,
             "ref_wav_b64": ref_b64,
+            "emo_ref_wav_b64": emo_ref_b64,
         },
         timeout=180.0,
     )
@@ -574,7 +623,9 @@ def _synthesize_dramatic_http_take(
     arr, sr = read_wav_float32(pcm_wav)
     trimmed, stats = desilence_audio(arr, sr)
     clean_take = write_wav_pcm16(takes_dir / f"{shot_id}_t{turn.index}_clean.wav", match_channels(trimmed, 2), sr)
-    if calibrate_speaking_rate:
+    # In v6 cinema mode (`preserve_natural_pauses=True`), NEVER run destructive 110ms pause-chopping
+    # or mechanical `ffmpeg atempo` stretching — preserve genuine human breaths & emotional tempo!
+    if calibrate_speaking_rate and not preserve_natural_pauses:
         return calibrate_dramatic_speaking_rate(clean_take, turn.text, acting_plan, sample_rate=sample_rate)
     return clean_take, max(0.20, stats.output_sec)
 
@@ -706,6 +757,8 @@ def run_stage2_speech(
                 "clause_pause": cfg.speech.clause_breath_pause,
                 "gap": cfg.speech.base_clause_gap_sec,
                 "calibrate_rate": cfg.speech.calibrate_speaking_rate,
+                "preserve_natural_pauses": cfg.speech.preserve_natural_pauses,
+                "indextts_emo_mode": cfg.speech.indextts_emo_mode,
                 "seed": shot.seed,
                 "turns": [
                     {
@@ -792,6 +845,7 @@ def run_stage2_speech(
                         target_cps_min=sub_dir.target_cps_min,
                         target_cps_max=sub_dir.target_cps_max,
                         emo_alpha=sub_dir.emo_alpha,
+                        emo_vector=resolve_emo_vector(sub_dir.emo_category),
                     )
                     if sub_dir
                     else None
@@ -805,8 +859,11 @@ def run_stage2_speech(
                     shot.id,
                     api_url=dramatic_url,
                     voicebank_dir=cfg.speech.voicebank_dir,
+                    emo_refs_dir=cfg.speech.emo_refs_dir,
+                    indextts_emo_mode=cfg.speech.indextts_emo_mode,
                     sample_rate=cfg.timeline.audio_sample_rate,
                     calibrate_speaking_rate=cfg.speech.calibrate_speaking_rate,
+                    preserve_natural_pauses=cfg.speech.preserve_natural_pauses,
                     acting_override=plan_ov,
                     paced_text_override=sub_dir.paced_text if sub_dir else None,
                 )

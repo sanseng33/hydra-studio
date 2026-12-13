@@ -35,6 +35,128 @@ from ..schema.manifest import ArtifactRecord, RunManifest, compute_stage_digest,
 
 
 @dataclass(frozen=True)
+class ShotEditDecision:
+    """Frame-accurate Stage 6 NLE Edit Decision List (EDL) entry for one shot."""
+
+    shot_id: str
+    fps: int
+    src_total_frames: int
+    src_vis_start_frame: int
+    src_vis_end_frame: int
+    src_aud_start_frame: int
+    src_aud_end_frame: int
+    out_vis_start_frame: int
+    out_vis_end_frame: int
+    clip_origin_frame: int  # source frame 0 -> master timeline frame (keeps 0ms lip-sync!)
+    aud_shift_frames: int = 0  # optional VO-only J-cut shift when no on-screen mouth is visible
+
+    @property
+    def out_vis_frames(self) -> int:
+        return self.out_vis_end_frame - self.out_vis_start_frame
+
+    @property
+    def has_visual_trim(self) -> bool:
+        return self.src_vis_start_frame > 0 or self.src_vis_end_frame < self.src_total_frames
+
+
+def resolve_episode_edit_plan(
+    spec: HydraEpisodeSpec,
+    *,
+    auto_trim_dead_tails: bool = False,
+    default_trim_head_sec: float = 0.0,
+    default_post_speech_hold_sec: float = 0.35,
+    enable_jl_cuts: bool = False,
+    default_j_cut_sec: float = 0.0,
+) -> tuple[list[ShotEditDecision], int]:
+    """Compute a frame-accurate Cinema EDL with Trim-on-Action & lip-sync-preserving J/L-cuts."""
+    decisions: list[ShotEditDecision] = []
+    out_cursor = 0
+    n_shots = len(spec.shots)
+
+    for idx, shot in enumerate(spec.shots):
+        if shot.timeline is None:
+            raise ValueError(f"Shot {shot.id} missing resolved timeline in Stage 6")
+        fps = int(shot.timeline.fps)
+        total_f = int(shot.timeline.target_frames)
+        min_vis_f = min(total_f, max(12, round(0.65 * fps)))
+
+        # 1. Head trim (Trim-on-Action) + J-cut lead-in
+        trim_head_sec = shot.edit_trim_head_sec
+        if trim_head_sec <= 0.0 and default_trim_head_sec > 0.0 and idx > 0:
+            trim_head_sec = default_trim_head_sec
+        trim_head_f = round(trim_head_sec * fps)
+
+        lead_sec = shot.audio_lead_in_sec
+        if enable_jl_cuts and lead_sec <= 0.0 and default_j_cut_sec > 0.0 and idx > 0 and shot.dialogue_turns:
+            lead_sec = default_j_cut_sec
+        lead_f = round(lead_sec * fps) if (enable_jl_cuts and idx > 0 and lead_sec > 0.0) else 0
+
+        aud_shift_f = 0
+        if lead_f > 0:
+            if shot.audio_mode in ("onscreen_dialogue", "alternating_dialogue"):
+                # Keep 0.000ms lip-sync on visible frames by advancing visual cut-in >= lead_f
+                # (clamped safely so the clip retains at least `min_vis_f` visible frames)
+                if trim_head_f < lead_f:
+                    trim_head_f = min(lead_f, max(0, total_f - min_vis_f))
+                    lead_f = min(lead_f, trim_head_f)
+            else:
+                # Off-screen VO has no visible mouth, so audio can freely pre-lap the previous shot
+                aud_shift_f = -lead_f
+                lead_f = 0
+
+        trim_head_f = max(0, min(trim_head_f, max(0, total_f - min_vis_f)))
+
+        # 2. Tail trim (explicit OR automatic dead-tail trim after speech settles)
+        if shot.edit_trim_tail_sec > 0.0:
+            trim_tail_f = round(shot.edit_trim_tail_sec * fps)
+        elif auto_trim_dead_tails and shot.dialogue_turns:
+            last_speech_end = max(
+                (t.resolved_end_sec or 0.0 for t in shot.dialogue_turns),
+                default=0.0,
+            )
+            desired_end_f = round((last_speech_end + default_post_speech_hold_sec) * fps)
+            trim_tail_f = max(0, total_f - desired_end_f)
+        else:
+            trim_tail_f = 0
+
+        vis_start_f = trim_head_f
+        vis_end_f = max(vis_start_f + min_vis_f, total_f - trim_tail_f)
+        vis_end_f = min(total_f, vis_end_f)
+
+        # 3. Audio source window (extends before vis_start_f for J-cut, after vis_end_f for L-cut)
+        src_aud_start_f = max(0, vis_start_f - lead_f)
+        trail_f = (
+            round(shot.audio_trail_out_sec * fps)
+            if (enable_jl_cuts and idx < n_shots - 1 and shot.audio_trail_out_sec > 0.0)
+            else 0
+        )
+        src_aud_end_f = min(total_f, vis_end_f + trail_f)
+
+        out_start_f = out_cursor
+        out_end_f = out_start_f + (vis_end_f - vis_start_f)
+        clip_origin_f = out_start_f - vis_start_f
+
+        decisions.append(
+            ShotEditDecision(
+                shot_id=shot.id,
+                fps=fps,
+                src_total_frames=total_f,
+                src_vis_start_frame=vis_start_f,
+                src_vis_end_frame=vis_end_f,
+                src_aud_start_frame=src_aud_start_f,
+                src_aud_end_frame=src_aud_end_f,
+                out_vis_start_frame=out_start_f,
+                out_vis_end_frame=out_end_f,
+                clip_origin_frame=clip_origin_f,
+                aud_shift_frames=aud_shift_f,
+            )
+        )
+        out_cursor = out_end_f
+
+    return decisions, out_cursor
+
+
+@dataclass(frozen=True)
 class EpisodeMasterResult:
     master_wav_path: Path
     srt_path: Path | None
@@ -53,19 +175,35 @@ def _format_srt_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
 
-def export_episode_srt(spec: HydraEpisodeSpec, dest_srt: str | Path) -> Path:
-    """Export millisecond-accurate UTF-8 `.srt` subtitles from resolved Stage 2 shot timelines."""
+def export_episode_srt(
+    spec: HydraEpisodeSpec,
+    dest_srt: str | Path,
+    *,
+    edl: list[ShotEditDecision] | None = None,
+) -> Path:
+    """Export millisecond-accurate UTF-8 `.srt` subtitles synced with Stage 6 EDL & J/L-cuts."""
     blocks: list[str] = []
     cue_no = 1
-    ep_offset_sec = 0.0
+    if edl is None:
+        edl, total_frames = resolve_episode_edit_plan(spec)
+    else:
+        total_frames = edl[-1].out_vis_end_frame if edl else 0
+    edl_by_id = {d.shot_id: d for d in edl}
+    fps_fallback = edl[0].fps if edl else 24
+    ep_total_sec = total_frames / float(fps_fallback)
 
     for shot in spec.shots:
         if shot.timeline is None:
             raise ValueError(f"Shot {shot.id} has no resolved timeline for SRT export")
+        dec = edl_by_id[shot.id]
+        fps = float(dec.fps)
+        vis_start_sec = dec.out_vis_start_frame / fps
+        vis_end_sec = dec.out_vis_end_frame / fps
+        aud_origin_sec = (dec.clip_origin_frame + dec.aud_shift_frames) / fps
 
         for overlay in shot.subtitle_overlays:
-            st = ep_offset_sec + 0.10
-            en = ep_offset_sec + min(shot.timeline.grid_duration_sec - 0.10, 2.20)
+            st = max(0.0, vis_start_sec + 0.10)
+            en = min(ep_total_sec, min(vis_end_sec - 0.10, vis_start_sec + 2.20))
             if en > st:
                 blocks.append(
                     f"{cue_no}\n{_format_srt_timestamp(st)} --> {_format_srt_timestamp(en)}\n{overlay}\n"
@@ -73,14 +211,13 @@ def export_episode_srt(spec: HydraEpisodeSpec, dest_srt: str | Path) -> Path:
                 cue_no += 1
 
         for turn in shot.dialogue_turns:
-            st = ep_offset_sec + (turn.resolved_start_sec or 0.0)
-            en = ep_offset_sec + (turn.resolved_end_sec or shot.timeline.grid_duration_sec)
-            blocks.append(
-                f"{cue_no}\n{_format_srt_timestamp(st)} --> {_format_srt_timestamp(en)}\n{turn.text}\n"
-            )
-            cue_no += 1
-
-        ep_offset_sec += shot.timeline.grid_duration_sec
+            st = max(0.0, aud_origin_sec + (turn.resolved_start_sec or 0.0))
+            en = min(ep_total_sec, aud_origin_sec + (turn.resolved_end_sec or shot.timeline.grid_duration_sec))
+            if en > st:
+                blocks.append(
+                    f"{cue_no}\n{_format_srt_timestamp(st)} --> {_format_srt_timestamp(en)}\n{turn.text}\n"
+                )
+                cue_no += 1
 
     out = Path(dest_srt)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -261,43 +398,69 @@ def build_episode_master_wav(
     client: ComfyHttpClient | None = None,
     preflight: PreflightReport | None = None,
     cache_dir: Path | None = None,
+    edl: list[ShotEditDecision] | None = None,
 ) -> tuple[Path, int]:
-    """Assemble sample-exact 48kHz stereo episode audio track (dialogue + multi-act BGM + Foley SFX)."""
+    """Assemble sample-exact 48kHz stereo episode audio track (dialogue with J/L-cuts + BGM + Foley SFX)."""
     scored_spec = (
         plan_episode_music_and_sfx(spec)
         if (auto_score_bgm or enable_sfx) and (not spec.music_cues or any(not s.sfx_cues for s in spec.shots))
         else spec
     )
 
-    total_frames = 0
-    segments: list[np.ndarray] = []
+    if edl is None:
+        edl, total_frames = resolve_episode_edit_plan(scored_spec)
+    else:
+        total_frames = edl[-1].out_vis_end_frame if edl else 0
+    edl_by_id = {d.shot_id: d for d in edl}
+
+    fps_ref = edl[0].fps if edl else 24
+    total_samples = round(total_frames * float(sample_rate) / float(fps_ref)) if total_frames > 0 else 0
+    dialogue_bus = np.zeros((total_samples, 2), dtype=np.float32)
     shot_windows: dict[str, tuple[int, int]] = {}
-    cursor = 0
+    fade_edge = round(0.020 * sample_rate)
 
     for shot in scored_spec.shots:
         if shot.timeline is None:
             raise ValueError(f"Shot {shot.id} missing resolved timeline in Stage 6")
-        shot_samples = round(shot.timeline.target_frames * float(sample_rate) / float(shot.timeline.fps))
-        shot_windows[shot.id] = (cursor, cursor + shot_samples)
-        cursor += shot_samples
-        total_frames += shot.timeline.target_frames
+        dec = edl_by_id[shot.id]
+        st_vis_samp = round(dec.out_vis_start_frame * float(sample_rate) / float(dec.fps))
+        en_vis_samp = round(dec.out_vis_end_frame * float(sample_rate) / float(dec.fps))
+        shot_windows[shot.id] = (st_vis_samp, min(total_samples, en_vis_samp))
 
         wav_path = shot.timeline.master_shot_wav_path
-        if wav_path and Path(wav_path).exists():
+        if wav_path and Path(wav_path).exists() and total_samples > 0:
             pcm, sr = read_wav_float32(wav_path)
-            pcm = resample_linear(pcm, sr, sample_rate)
-            pcm = match_channels(pcm, 2)
-            seg = np.zeros((shot_samples, 2), dtype=np.float32)
-            copy_n = min(shot_samples, len(pcm))
-            seg[:copy_n] = pcm[:copy_n]
-            segments.append(seg)
-        else:
-            segments.append(np.zeros((shot_samples, 2), dtype=np.float32))
+            pcm = match_channels(resample_linear(pcm, sr, sample_rate), 2)
+            src_st = round(dec.src_aud_start_frame * float(sample_rate) / float(dec.fps))
+            src_en = round(dec.src_aud_end_frame * float(sample_rate) / float(dec.fps))
+            src_st = max(0, min(src_st, len(pcm)))
+            src_en = max(src_st, min(src_en, len(pcm)))
+            slice_pcm = pcm[src_st:src_en].copy()
+            if len(slice_pcm) == 0:
+                continue
 
-    dialogue_bus = (
-        np.concatenate(segments, axis=0) if segments else np.zeros((0, 2), dtype=np.float32)
-    )
-    total_samples = len(dialogue_bus)
+            # Smooth 20ms cosine edge fades whenever trimmed or overlapping across a J/L-cut boundary
+            if dec.src_aud_start_frame > 0 or dec.src_aud_start_frame < dec.src_vis_start_frame:
+                fi = min(fade_edge, len(slice_pcm) // 4)
+                if fi > 2:
+                    slice_pcm[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)[:, None]
+            if dec.src_aud_end_frame < dec.src_total_frames or dec.src_aud_end_frame > dec.src_vis_end_frame:
+                fo = min(fade_edge, len(slice_pcm) // 4)
+                if fo > 2:
+                    slice_pcm[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)[:, None]
+
+            dst_start = round(
+                (dec.clip_origin_frame + dec.aud_shift_frames + dec.src_aud_start_frame)
+                * float(sample_rate)
+                / float(dec.fps)
+            )
+            if dst_start < 0:
+                slice_pcm = slice_pcm[-dst_start:]
+                dst_start = 0
+            dst_end = min(total_samples, dst_start + len(slice_pcm))
+            copy_n = dst_end - dst_start
+            if copy_n > 0:
+                dialogue_bus[dst_start:dst_end] += slice_pcm[:copy_n]
 
     # 1. Build BGM Bus (explicit WAV override OR multi-act `MusicCueSpec` engine)
     if bgm_wav_path and Path(bgm_wav_path).exists():
@@ -431,6 +594,15 @@ def run_stage6_master(
         if repo_candidate.exists():
             sb_dir = repo_candidate
 
+    edl, _edl_frames = resolve_episode_edit_plan(
+        scored_spec,
+        auto_trim_dead_tails=cfg.master.auto_trim_dead_tails,
+        default_trim_head_sec=cfg.master.default_trim_head_sec,
+        default_post_speech_hold_sec=cfg.master.default_post_speech_hold_sec,
+        enable_jl_cuts=cfg.master.enable_jl_cuts,
+        default_j_cut_sec=cfg.master.default_j_cut_sec,
+    )
+
     master_wav = master_dir / f"ep{scored_spec.episode}_master_audio.wav"
     master_wav, total_frames = build_episode_master_wav(
         scored_spec,
@@ -449,11 +621,12 @@ def run_stage6_master(
         client=client,
         preflight=preflight,
         cache_dir=bgm_cache_dir,
+        edl=edl,
     )
 
     srt_path: Path | None = None
     if cfg.master.export_srt:
-        srt_path = export_episode_srt(scored_spec, master_dir / f"ep{scored_spec.episode}.srt")
+        srt_path = export_episode_srt(scored_spec, master_dir / f"ep{scored_spec.episode}.srt", edl=edl)
 
     fps = (
         scored_spec.shots[0].timeline.fps
@@ -466,13 +639,6 @@ def run_stage6_master(
     master_mp4: Path | None = None
 
     if ffmpeg and rendered_clips and all(s.id in rendered_clips for s in scored_spec.shots):
-        concat_list = master_dir / "concat_inputs.txt"
-        lines = []
-        for s in scored_spec.shots:
-            escaped = str(rendered_clips[s.id].resolve()).replace("'", "'\\''")
-            lines.append(f"file '{escaped}'")
-        concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
         mp4_filename = output_mp4_name or f"{scored_spec.project_id}_ep{scored_spec.episode}_master.mp4"
         out_mp4 = master_dir / mp4_filename
         vf_filters: list[str] = []
@@ -483,27 +649,64 @@ def run_stage6_master(
             g_val = round(cfg.master.film_grain_strength, 2)
             vf_filters.append(f"noise=c0s={g_val}:c0f=t+u")
 
-        cmd = [
-            ffmpeg,
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            str(concat_list),
-            "-i",
-            str(master_wav),
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-        ]
-        if vf_filters:
-            cmd += ["-vf", ",".join(vf_filters)]
+        any_trimmed = any(d.has_visual_trim for d in edl)
+        if any_trimmed:
+            # Frame-accurate NLE Trim-on-Action assembly via filter_complex (zero GOP-seek slop)
+            cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+            filter_parts: list[str] = []
+            concat_inputs: list[str] = []
+            for idx, (s, dec) in enumerate(zip(scored_spec.shots, edl, strict=True)):
+                cmd += ["-i", str(rendered_clips[s.id].resolve())]
+                filter_parts.append(
+                    f"[{idx}:v]trim=start_frame={dec.src_vis_start_frame}:end_frame={dec.src_vis_end_frame},"
+                    f"setpts=PTS-STARTPTS[v{idx}]"
+                )
+                concat_inputs.append(f"[v{idx}]")
+            audio_idx = len(scored_spec.shots)
+            cmd += ["-i", str(master_wav)]
+            v_chain = f"{''.join(concat_inputs)}concat=n={len(scored_spec.shots)}:v=1:a=0[vcat]"
+            if vf_filters:
+                v_chain += f";[vcat]{','.join(vf_filters)}[vout]"
+                v_map = "[vout]"
+            else:
+                v_map = "[vcat]"
+            filter_parts.append(v_chain)
+            cmd += [
+                "-filter_complex",
+                ";".join(filter_parts),
+                "-map",
+                v_map,
+                "-map",
+                f"{audio_idx}:a:0",
+            ]
+        else:
+            concat_list = master_dir / "concat_inputs.txt"
+            lines = []
+            for s in scored_spec.shots:
+                escaped = str(rendered_clips[s.id].resolve()).replace("'", "'\\''")
+                lines.append(f"file '{escaped}'")
+            concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-i",
+                str(master_wav),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+            ]
+            if vf_filters:
+                cmd += ["-vf", ",".join(vf_filters)]
         cmd += [
             "-c:v",
             "libx264",

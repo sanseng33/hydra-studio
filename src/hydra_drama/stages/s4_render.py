@@ -250,7 +250,11 @@ def run_stage4_and_5_render(
                 carry_source_note = f"carry_rejected_reanchored({drift.reason})"
 
         allow_zoom = bool(_INTENTIONAL_ZOOM_RE.search(shot.camera_move))
-        use_tail_lock = cfg.h3.lock_tail_frame_scale and not allow_zoom
+        use_tail_lock = (
+            cfg.h3.lock_tail_frame_scale
+            and cfg.h3.visual_guide_mode != "none"
+            and not allow_zoom
+        )
         dest_mp4 = clips_dir / f"{shot.id}.mp4"
         digest = compute_stage_digest(
             {
@@ -259,6 +263,7 @@ def run_stage4_and_5_render(
                 "negative": compiled.negative_prompt,
                 "opening_sha": sha256_file(opening_png),
                 "lock_tail_frame_scale": use_tail_lock,
+                "visual_guide_mode": cfg.h3.visual_guide_mode,
                 "frames": shot.timeline.target_frames,
                 "audio_sha": (
                     sha256_file(shot.timeline.master_shot_wav_path)

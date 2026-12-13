@@ -159,28 +159,37 @@ def build_h3_omniref_workflow(
     graph["120"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": ref_inputs}
 
     # Timeline & Frame-0 Anchor (`MiniMaxH3AddGuide` at `frame_idx=0`):
-    # Anchors single opening frame (`guide_frames=1`) + full timeline `cond_audio` on shared 3D RoPE time axis!
-    guide_inputs: dict[str, Any] = {
-        "positive": ["120", 0],
-        "latent": ["120", 1],
-        "vae": ["106", 0],
-        "image": ["110", 0],
-        "frame_idx": 0,
-    }
-    if ref_audio_remote is not None and h3_cfg.audio_guide_mode == "timeline_lock":
-        guide_inputs["audio_vae"] = ["107", 0]
-        guide_inputs["audio"] = ["115", 0]
-    graph["118"] = {"class_type": "MiniMaxH3AddGuide", "inputs": guide_inputs}
-    pass1_pos_tail = "118"
+    # - `visual_guide_mode == "none"` (v6 Cinema Acting): NEVER pin frame 0 / frame -1 visually (avoids
+    #   frozen-photograph opening & tail-magnet gaze snap); attach an AUDIO-ONLY `MiniMaxH3AddGuide` at
+    #   `frame_idx=0` when `audio_guide_mode == "timeline_lock"` so lip-sync stays frame-exact while
+    #   `<Picture 1>` in `MiniMaxH3ReferenceToVideo` gives actors natural organic motion & gaze!
+    # - `visual_guide_mode in ("opening_only", "dual_bookend")`: legacy visual anchor at frame 0 (+ optional -1).
+    attach_visual_f0 = h3_cfg.visual_guide_mode != "none"
+    attach_audio_lock = ref_audio_remote is not None and h3_cfg.audio_guide_mode == "timeline_lock"
 
-    # Optional Tail-Frame Tripod Scale Anchor (`MiniMaxH3AddGuide` at `frame_idx=-1`):
-    # Clamps the final latent frame to verified 1.00x camera scale so H3 cannot monotonically zoom into faces!
-    if tail_keyframe_remote is not None:
+    pass1_pos_tail = "120"
+    if attach_visual_f0 or attach_audio_lock:
+        guide_inputs: dict[str, Any] = {
+            "positive": ["120", 0],
+            "latent": ["120", 1],
+            "frame_idx": 0,
+        }
+        if attach_visual_f0:
+            guide_inputs["vae"] = ["106", 0]
+            guide_inputs["image"] = ["110", 0]
+        if attach_audio_lock:
+            guide_inputs["audio_vae"] = ["107", 0]
+            guide_inputs["audio"] = ["115", 0]
+        graph["118"] = {"class_type": "MiniMaxH3AddGuide", "inputs": guide_inputs}
+        pass1_pos_tail = "118"
+
+    # Optional Tail-Frame Tripod Scale Anchor (`MiniMaxH3AddGuide` at `frame_idx=-1`, disabled in v6 `none` mode)
+    if tail_keyframe_remote is not None and h3_cfg.visual_guide_mode != "none":
         graph["110t"] = {"class_type": "LoadImage", "inputs": {"image": tail_keyframe_remote}}
         graph["119"] = {
             "class_type": "MiniMaxH3AddGuide",
             "inputs": {
-                "positive": ["118", 0],
+                "positive": [pass1_pos_tail, 0],
                 "latent": ["120", 1],
                 "vae": ["106", 0],
                 "image": ["110t", 0],
@@ -277,24 +286,27 @@ def build_h3_omniref_workflow(
         up_ref_inputs["height"] = up_h
         graph["143"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": up_ref_inputs}
 
-        up_guide_inputs: dict[str, Any] = {
-            "positive": ["143", 0],
-            "latent": ["141", 0],
-            "vae": ["106", 0],
-            "image": ["110", 0],
-            "frame_idx": 0,
-        }
-        if ref_audio_remote is not None and h3_cfg.audio_guide_mode == "timeline_lock":
-            up_guide_inputs["audio_vae"] = ["107", 0]
-            up_guide_inputs["audio"] = ["115", 0]
-        graph["144"] = {"class_type": "MiniMaxH3AddGuide", "inputs": up_guide_inputs}
-        pass2_pos_tail = "144"
+        pass2_pos_tail = "143"
+        if attach_visual_f0 or attach_audio_lock:
+            up_guide_inputs: dict[str, Any] = {
+                "positive": ["143", 0],
+                "latent": ["141", 0],
+                "frame_idx": 0,
+            }
+            if attach_visual_f0:
+                up_guide_inputs["vae"] = ["106", 0]
+                up_guide_inputs["image"] = ["110", 0]
+            if attach_audio_lock:
+                up_guide_inputs["audio_vae"] = ["107", 0]
+                up_guide_inputs["audio"] = ["115", 0]
+            graph["144"] = {"class_type": "MiniMaxH3AddGuide", "inputs": up_guide_inputs}
+            pass2_pos_tail = "144"
 
-        if tail_keyframe_remote is not None:
+        if tail_keyframe_remote is not None and h3_cfg.visual_guide_mode != "none":
             graph["144t"] = {
                 "class_type": "MiniMaxH3AddGuide",
                 "inputs": {
-                    "positive": ["144", 0],
+                    "positive": [pass2_pos_tail, 0],
                     "latent": ["141", 0],
                     "vae": ["106", 0],
                     "image": ["110t", 0],

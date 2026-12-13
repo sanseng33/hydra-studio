@@ -154,6 +154,30 @@ class ShotSpec(BaseModel):
     continuity_mode: ContinuityMode = "fresh_anchor"
     carry_from_shot_id: str | None = None
     nominal_duration_sec: float = Field(default=4.0, gt=0.0)
+    edit_trim_head_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=2.0,
+        description="Stage 6 NLE Trim-on-Action: trim stiff opening seconds before visual cut-in",
+    )
+    edit_trim_tail_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=3.0,
+        description="Stage 6 NLE Trim-on-Action: trim dead tail seconds before visual cut-out",
+    )
+    audio_lead_in_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.5,
+        description="Stage 6 J-cut: start this shot's audio N seconds BEFORE its visual cut-in",
+    )
+    audio_trail_out_sec: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.5,
+        description="Stage 6 L-cut: trail this shot's audio N seconds AFTER its visual cut-out",
+    )
     seed: int = Field(ge=0)
     negative_constraints: list[str] = Field(
         default_factory=lambda: list(CANONICAL_NEGATIVE_CLAUSES)

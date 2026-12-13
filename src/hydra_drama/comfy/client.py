@@ -57,7 +57,7 @@ class ComfyHttpClient:
         for attempt in range(self.cfg.max_retries + 2):
             try:
                 resp = self._http.request(method, url, **kwargs)
-                if resp.status_code in (502, 503, 504) and attempt < self.cfg.max_retries + 1:
+                if resp.status_code in (502, 503, 504, 530) and attempt < self.cfg.max_retries + 1:
                     time.sleep(min(8.0, 1.5 * (attempt + 1)))
                     continue
                 return resp
@@ -121,7 +121,7 @@ class ComfyHttpClient:
                         "overwrite": "true" if overwrite else "false",
                     },
                 )
-                if resp.status_code in (502, 503, 504) and attempt < self.cfg.max_retries + 1:
+                if resp.status_code in (502, 503, 504, 530) and attempt < self.cfg.max_retries + 1:
                     time.sleep(min(8.0, 1.5 * (attempt + 1)))
                     continue
                 break
@@ -165,7 +165,8 @@ class ComfyHttpClient:
                 transient_failures = 0
             except (httpx.TransportError, httpx.HTTPStatusError):
                 transient_failures += 1
-                if transient_failures > self.cfg.max_retries + 2:
+                # Tolerate ~3 minutes of tunnel hiccups (Cloudflare 530/502) while the GPU keeps rendering
+                if transient_failures > max(self.cfg.max_retries + 2, 36):
                     raise
                 time.sleep(self.cfg.poll_interval_sec * 2)
                 continue

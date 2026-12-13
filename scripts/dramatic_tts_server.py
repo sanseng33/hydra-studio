@@ -66,6 +66,21 @@ CHARACTER_VOICE_BLUEPRINTS: dict[str, tuple[str, str]] = {
 }
 
 
+# IndexTTS-2 official 8-dim emotion vector order:
+# [happy, angry, sad, afraid, disgusted, melancholic, surprised, calm]
+EMO_CATEGORY_VECTORS: dict[str, list[float]] = {
+    "panic_scream": [0.0, 0.25, 0.20, 0.90, 0.0, 0.0, 0.35, 0.0],
+    "urgent_command": [0.0, 0.55, 0.0, 0.35, 0.0, 0.0, 0.20, 0.0],
+    "urgent_plea": [0.0, 0.10, 0.72, 0.45, 0.0, 0.25, 0.0, 0.0],
+    "angry_firm": [0.0, 0.85, 0.0, 0.0, 0.35, 0.0, 0.0, 0.0],
+    "cheerful_bright": [0.85, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.10],
+    "tragic_sob": [0.0, 0.0, 0.88, 0.15, 0.0, 0.55, 0.0, 0.0],
+    "cold_menace": [0.0, 0.38, 0.0, 0.0, 0.62, 0.25, 0.0, 0.15],
+    "intimate_murmur": [0.0, 0.0, 0.35, 0.0, 0.0, 0.65, 0.0, 0.20],
+    "warm_gentle": [0.35, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.50],
+}
+
+
 class SynthesizeRequest(BaseModel):
     speaker_id: str
     text: str
@@ -74,10 +89,13 @@ class SynthesizeRequest(BaseModel):
     emo_category: str = "warm_gentle"
     instruct_cn: str = "自然松弛的真人影视实拍生活化口语，带着真挚情感起伏，严禁播音朗诵腔"
     emo_alpha: float = 0.85
+    emo_vector: list[float] | None = None
+    emo_mode: str = "auto"  # auto | emo_ref | emo_vector | voicedesign_transfer
     target_cps_min: float = 4.6
     target_cps_max: float = 5.6
     persona: str = ""
     ref_wav_b64: str | None = None
+    emo_ref_wav_b64: str | None = None
 
 
 def _gender_age_actor_tag(speaker_id: str, persona: str) -> str:
@@ -111,17 +129,10 @@ class DramaticActingEngine:
 
     def _load_cuda(self) -> None:
         import torch
-        from qwen_tts import Qwen3TTSModel
 
-        vd_id = os.environ.get("HYDRA_QWEN_VD_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign")
-        print(f"[DramaticTTS] Loading CUDA VoiceDesign model: {vd_id} ...", flush=True)
-        self._qwen_vd = Qwen3TTSModel.from_pretrained(
-            vd_id,
-            device_map="cuda:0",
-            dtype=torch.bfloat16,
-        )
-
+        skip_qwen = os.environ.get("HYDRA_SKIP_QWEN_VD", "").lower() in ("1", "true", "yes")
         idx_dir = os.environ.get("HYDRA_INDEXTTS2_DIR", "/content/index-tts/checkpoints")
+
         if Path(idx_dir).exists():
             print(f"[DramaticTTS] Loading CUDA IndexTTS-2 from {idx_dir} ...", flush=True)
             from indextts.infer_v2 import IndexTTS2
@@ -131,14 +142,31 @@ class DramaticActingEngine:
                 model_dir=idx_dir,
                 use_fp16=True,
             )
-        else:
-            print("[DramaticTTS] IndexTTS-2 dir not found; using Qwen3-TTS-Base + VoiceDesign CUDA chain", flush=True)
-            base_id = os.environ.get("HYDRA_QWEN_BASE_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-Base")
-            self._index_tts = ("qwen_base_cuda", Qwen3TTSModel.from_pretrained(
-                base_id,
+
+        if not skip_qwen or self._index_tts is None:
+            from qwen_tts import Qwen3TTSModel
+
+            vd_id = os.environ.get("HYDRA_QWEN_VD_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign")
+            print(f"[DramaticTTS] Loading CUDA VoiceDesign model: {vd_id} ...", flush=True)
+            self._qwen_vd = Qwen3TTSModel.from_pretrained(
+                vd_id,
                 device_map="cuda:0",
                 dtype=torch.bfloat16,
-            ))
+            )
+
+        if self._index_tts is None:
+            from qwen_tts import Qwen3TTSModel
+
+            print("[DramaticTTS] IndexTTS-2 dir not found; using Qwen3-TTS-Base + VoiceDesign CUDA chain", flush=True)
+            base_id = os.environ.get("HYDRA_QWEN_BASE_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-Base")
+            self._index_tts = (
+                "qwen_base_cuda",
+                Qwen3TTSModel.from_pretrained(
+                    base_id,
+                    device_map="cuda:0",
+                    dtype=torch.bfloat16,
+                ),
+            )
 
     def _load_mlx(self) -> None:
         from mlx_audio.tts.utils import load_model
@@ -267,17 +295,25 @@ class DramaticActingEngine:
         self._synthesize_voicedesign(sample_line, voice_instruct, ref_path)
         return ref_path, True
 
-    def synthesize(self, req: SynthesizeRequest) -> tuple[bytes, bytes | None]:
+    def _resolve_emo_vector(self, req: SynthesizeRequest) -> list[float]:
+        if req.emo_vector and len(req.emo_vector) == 8:
+            return [max(0.0, min(1.0, float(x))) for x in req.emo_vector]
+        return list(EMO_CATEGORY_VECTORS.get(req.emo_category, EMO_CATEGORY_VECTORS["warm_gentle"]))
+
+    def synthesize(self, req: SynthesizeRequest) -> tuple[bytes, bytes | None, str]:
         spk_ref, newly_minted = self.ensure_speaker_ref(req)
         actor_tag = _gender_age_actor_tag(req.speaker_id, req.persona)
+        emo_vec = self._resolve_emo_vector(req)
+        emo_ref_hash = hashlib.sha256(req.emo_ref_wav_b64.encode()).hexdigest()[:8] if req.emo_ref_wav_b64 else "none"
 
         emo_key = hashlib.sha256(
-            f"{req.speaker_id}|{req.text}|{req.instruct_cn}".encode()
+            f"{req.speaker_id}|{req.text}|{req.instruct_cn}|{req.emo_mode}|{emo_vec}|{req.emo_alpha:.2f}|{emo_ref_hash}".encode()
         ).hexdigest()[:14]
         out_wav = self.emo_dir / f"out_{emo_key}.wav"
+        used_mode = "mlx_voxcpm2"
 
         if self.engine == "mlx":
-            # VoxCPM2 native controllable voice cloning: `ref_audio` locks speaker timbre + `instruct` drives acting!
+            # MLX offline fallback only; production dramatic acting runs IndexTTS-2 on CUDA A100.
             if not out_wav.exists():
                 self._synthesize_voicedesign(
                     req.text,
@@ -285,7 +321,65 @@ class DramaticActingEngine:
                     out_wav,
                     ref_audio=spk_ref,
                 )
+        elif not isinstance(self._index_tts, tuple) and self._index_tts is not None:
+            # True IndexTTS-2 disentangled timbre (`spk_audio_prompt`) + emotional performance!
+            # Priority:
+            # 1. Explicit curated human emotional reference (`emo_ref_wav_b64` / `assets/emo_refs/<cat>.wav`);
+            # 2. Direct 8-dim `emo_vector` (fast, deterministic, zero calm-ref collapse, works standalone without Qwen-VD);
+            # 3. VoiceDesign-acted `emo_audio_prompt` transfer (when `emo_mode="voicedesign_transfer"` and Qwen-VD loaded).
+            local_emo_ref: Path | None = None
+            if req.emo_ref_wav_b64:
+                local_emo_ref = self.emo_dir / f"human_emo_{emo_ref_hash}.wav"
+                if not local_emo_ref.exists():
+                    local_emo_ref.write_bytes(base64.b64decode(req.emo_ref_wav_b64))
+            else:
+                server_emo_dir = Path(os.environ.get("HYDRA_EMO_REFS_DIR", "assets/emo_refs"))
+                cand = server_emo_dir / f"{req.emo_category}.wav"
+                if cand.exists() and cand.stat().st_size > 1024:
+                    local_emo_ref = cand
+
+            if local_emo_ref is not None and req.emo_mode in ("auto", "emo_ref"):
+                used_mode = "indextts2_emo_ref"
+                if not out_wav.exists():
+                    self._index_tts.infer(
+                        spk_audio_prompt=str(spk_ref),
+                        text=req.text,
+                        output_path=str(out_wav),
+                        emo_audio_prompt=str(local_emo_ref),
+                        emo_alpha=float(req.emo_alpha),
+                        use_random=False,
+                    )
+            elif req.emo_mode == "voicedesign_transfer" and self._qwen_vd is not None:
+                used_mode = "indextts2_voicedesign_transfer"
+                emo_wav = self.emo_dir / f"emo_{emo_key}.wav"
+                full_instruct = (
+                    f"{actor_tag}，标准普通话影视实拍现场表演：{req.instruct_cn}。"
+                    f"整句一气呵成自然连贯，有真实的人物气息起伏与情感重音，严禁朗诵腔与机械停顿。"
+                )
+                if not emo_wav.exists():
+                    self._synthesize_voicedesign(req.text, full_instruct, emo_wav)
+                if not out_wav.exists():
+                    self._index_tts.infer(
+                        spk_audio_prompt=str(spk_ref),
+                        text=req.text,
+                        output_path=str(out_wav),
+                        emo_audio_prompt=str(emo_wav),
+                        emo_alpha=float(req.emo_alpha),
+                        use_random=False,
+                    )
+            else:
+                used_mode = "indextts2_emo_vector"
+                if not out_wav.exists():
+                    self._index_tts.infer(
+                        spk_audio_prompt=str(spk_ref),
+                        text=req.text,
+                        output_path=str(out_wav),
+                        emo_vector=emo_vec,
+                        emo_alpha=float(req.emo_alpha),
+                        use_random=False,
+                    )
         else:
+            used_mode = "cuda_voicedesign_only"
             emo_wav = self.emo_dir / f"emo_{emo_key}.wav"
             full_instruct = (
                 f"{actor_tag}，标准普通话影视实拍现场表演：{req.instruct_cn}。"
@@ -293,21 +387,11 @@ class DramaticActingEngine:
             )
             if not emo_wav.exists():
                 self._synthesize_voicedesign(req.text, full_instruct, emo_wav)
-            if not isinstance(self._index_tts, tuple) and self._index_tts is not None:
-                self._index_tts.infer(
-                    spk_audio_prompt=str(spk_ref),
-                    text=req.text,
-                    output_path=str(out_wav),
-                    emo_audio_prompt=str(emo_wav),
-                    emo_alpha=float(req.emo_alpha),
-                    use_random=False,
-                )
-            else:
-                out_wav = emo_wav
+            out_wav = emo_wav
 
         wav_bytes = out_wav.read_bytes()
         minted_bytes = spk_ref.read_bytes() if newly_minted else None
-        return wav_bytes, minted_bytes
+        return wav_bytes, minted_bytes, used_mode
 
 
 def create_app(engine_inst: DramaticActingEngine) -> FastAPI:
@@ -326,8 +410,8 @@ def create_app(engine_inst: DramaticActingEngine) -> FastAPI:
 
     @app.post("/synthesize")
     async def synthesize(req: SynthesizeRequest) -> Response:
-        wav_bytes, minted_ref = engine_inst.synthesize(req)
-        headers: dict[str, str] = {}
+        wav_bytes, minted_ref, used_mode = engine_inst.synthesize(req)
+        headers: dict[str, str] = {"X-Acting-Mode": used_mode}
         if minted_ref is not None:
             headers["X-Voice-Minted"] = "1"
         with sf.SoundFile(io.BytesIO(wav_bytes)) as f:

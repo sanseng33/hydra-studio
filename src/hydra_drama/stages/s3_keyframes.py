@@ -449,8 +449,12 @@ def run_stage3_keyframes(
             )
             manifest.save(run_dir / "run_manifest.json")
 
-        # Synthesize tripod-locked `<shot_id>_tail.png` for non-zoom shots when dual-guide locking is active
-        if cfg.h3.lock_tail_frame_scale and not _INTENTIONAL_ZOOM_RE.search(shot.camera_move):
+        # Synthesize tripod-locked `<shot_id>_tail.png` ONLY when legacy dual-guide locking is active
+        if (
+            cfg.h3.lock_tail_frame_scale
+            and cfg.h3.visual_guide_mode != "none"
+            and not _INTENTIONAL_ZOOM_RE.search(shot.camera_move)
+        ):
             tail_dest = kf_dir / f"{shot.id}_tail.png"
             tail_digest = compute_stage_digest(
                 {"shot_id": shot.id, "opening_sha": sha256_file(dest), "backend": cfg.keyframe.backend}
