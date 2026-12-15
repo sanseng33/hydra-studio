@@ -1,0 +1,115 @@
+# Hydra v7 Continuity & Anti-Zoom Cinema Profile (Colab A100 40GB/80GB):
+# 1. Sweet-spot visual anchoring: `visual_guide_mode: "opening_only"` + `lock_tail_frame_scale: false`
+#    - Anchors ONLY `frame_idx=0` so opening lens scale is locked AND `bounded_carry` shot-to-shot
+#      last-frame handoffs are 100% pixel-seamless;
+#    - NEVER anchors `frame_idx=-1`, preserving natural organic acting & end-of-shot gaze follow-through!
+# 2. Strict anti-zoom camera discipline: `strict_constant_focal_length: true` + `max_zoom_creep_scale: 1.16`
+#    - Keeps `ZOOM_CREEP_NEGATIVE_BAN` and `check_camera_zoom_creep` active on EVERY shot;
+#    - Exact 9:16 aspect lock (`0.562500`, all multiples of 32): `1152x2048 -> 576x1024 -> 864x1536`.
+# 3. Calibrated IndexTTS-2 emotional acting: convex-hull `emo_vector` (`sum <= 0.78`), zero 110ms pause-chopping,
+#    zero mechanical `atempo`.
+# 4. Seamless NLE Montage: `Trim-on-Action` + `J/L-cut` while automatically protecting `bounded_carry` handoffs.
+
+comfy:
+  timeout_sec: 3600.0
+  poll_interval_sec: 2.5
+  max_retries: 4
+  free_vram_on_stage_switch: true
+
+render:
+  width: 864
+  height: 1536
+  fps: 24
+  seed_base: 2026121401
+
+timeline:
+  fps: 24
+  default_pre_roll_sec: 0.35
+  default_turn_gap_sec: 0.24
+  default_post_roll_sec: 0.42
+  min_visual_sec: 2.4
+
+speech:
+  backend: "dramatic_http"
+  dramatic_api_url: "http://127.0.0.1:18890"
+  voicebank_dir: "assets/voices"
+  emo_refs_dir: "assets/emo_refs"
+  indextts_emo_mode: "auto"
+  clause_breath_pause: false
+  calibrate_speaking_rate: false
+  preserve_natural_pauses: true
+
+keyframe:
+  backend: "minimax_h3_image"
+  photographic_realism: true
+  h3_image_unet: "minimax_h3_image_pruned_int8_convrot.safetensors"
+  h3_image_vae: "minimax_h3_image_vae_fp16.safetensors"
+  h3_image_width: 1152
+  h3_image_height: 2048
+  h3_image_steps: 6
+  max_retries: 4
+
+h3:
+  prefer_distilled_omniref: false
+  use_turbo_lora: false
+  unet_override: "minimax_h3_ref2va_int8_convrot.safetensors"
+  steps_base: 20
+  render_width: 576
+  render_height: 1024
+  sampler_name: "res_multistep"
+  scheduler: "beta"
+  shift_video: 12.0
+  shift_audio: 3.0
+  low_vram_head_chunks: 0
+  cinematic_realism_prompt: true
+  attach_character_ref_cards: false
+  visual_guide_mode: "opening_only"     # Locks frame 0 for focal scale & seamless `bounded_carry`; NEVER pins frame -1!
+  lock_tail_frame_scale: false          # Zero end-of-shot magnetic gaze snap!
+  strict_constant_focal_length: true    # Never allow runaway face push-in; enforce zoom QA on EVERY shot!
+  audio_guide_mode: "timeline_lock"
+  realism_loras:
+    - name: "h3-realism-people-t2v-i2v-r2v.safetensors"
+      strength: 0.72
+      trigger_word: "r34l1sm"
+      closeup_only: false
+  latent_upscale:
+    enabled: true
+    model_name: "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
+    width: 864
+    height: 1536
+    steps: 8
+    denoise: 0.36
+    scheduler: "simple"
+    context_length: 90
+    context_overlap: 22
+  nag:
+    enabled: true
+    scale: 4.8
+    alpha: 0.35
+    tau: 2.5
+
+qa:
+  min_arcface_sim: 0.42
+  max_zoom_creep_scale: 1.16            # Strict anti-face-magnification gate across ALL shots
+  max_video_retries: 2
+
+master:
+  enabled: true
+  sample_rate: 48000
+  target_lufs: -14.0
+  true_peak_db: -1.5
+  auto_score_bgm: true
+  enable_sfx: true
+  bgm_backend: "hybrid"
+  soundbank_dir: "assets/soundbank"
+  bgm_base_rms_db: -17.5
+  bgm_duck_db: -8.0
+  sfx_gain_db: -14.0
+  highlight_rolloff: true
+  film_grain_strength: 3.2
+  export_srt: true
+  auto_trim_dead_tails: true
+  default_trim_head_sec: 0.18           # Trims opening hold on fresh_anchor; auto-0 on bounded_carry handoffs!
+  default_post_speech_hold_sec: 0.35
+  enable_jl_cuts: true
+  default_j_cut_sec: 0.0

@@ -183,8 +183,8 @@ def build_h3_omniref_workflow(
         graph["118"] = {"class_type": "MiniMaxH3AddGuide", "inputs": guide_inputs}
         pass1_pos_tail = "118"
 
-    # Optional Tail-Frame Tripod Scale Anchor (`MiniMaxH3AddGuide` at `frame_idx=-1`, disabled in v6 `none` mode)
-    if tail_keyframe_remote is not None and h3_cfg.visual_guide_mode != "none":
+    # Optional Tail-Frame Tripod Scale Anchor (`MiniMaxH3AddGuide` at `frame_idx=-1`, disabled unless `lock_tail_frame_scale=True`)
+    if tail_keyframe_remote is not None and h3_cfg.visual_guide_mode != "none" and h3_cfg.lock_tail_frame_scale:
         graph["110t"] = {"class_type": "LoadImage", "inputs": {"image": tail_keyframe_remote}}
         graph["119"] = {
             "class_type": "MiniMaxH3AddGuide",
@@ -302,7 +302,7 @@ def build_h3_omniref_workflow(
             graph["144"] = {"class_type": "MiniMaxH3AddGuide", "inputs": up_guide_inputs}
             pass2_pos_tail = "144"
 
-        if tail_keyframe_remote is not None and h3_cfg.visual_guide_mode != "none":
+        if tail_keyframe_remote is not None and h3_cfg.visual_guide_mode != "none" and h3_cfg.lock_tail_frame_scale:
             graph["144t"] = {
                 "class_type": "MiniMaxH3AddGuide",
                 "inputs": {

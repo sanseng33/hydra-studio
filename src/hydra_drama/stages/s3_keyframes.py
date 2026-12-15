@@ -72,6 +72,7 @@ def synthesize_single_shot_keyframe(
     dest_png: Path,
     *,
     carry_frame_candidate: Path | None = None,
+    spatial_anchor_path: Path | None = None,
     ocr_gate: CleanTextGate | None = None,
     id_gate: ArcFaceIdentityGate | None = None,
     seed_bump: int = 0,
@@ -109,8 +110,13 @@ def synthesize_single_shot_keyframe(
     else:
         fallback_reason = ""
 
-    # 2. `fresh_anchor` synthesis via Qwen-Image-Edit-2511
-    plate_remote = client.upload_input_asset(scene.plate_image, category="plates")
+    # 2. `fresh_anchor` (or spatial-anchored same-room/car cutback) synthesis
+    plate_source = (
+        spatial_anchor_path
+        if (spatial_anchor_path is not None and spatial_anchor_path.exists())
+        else Path(scene.plate_image)
+    )
+    plate_remote = client.upload_input_asset(plate_source, category="plates")
     char_refs_remote: list[tuple[CharacterSpec, str, bool]] = []
     expected_centroids: dict[str, list[float]] = {}
 
@@ -396,16 +402,26 @@ def run_stage3_keyframes(
                 _, vp = c_obj.resolve_view_asset(shot.framing, shot.camera_angle, hidden_face=is_hid)
             if vp and Path(vp).exists():
                 char_view_shas.append(sha256_file(vp))
-        plate_sha = (
-            sha256_file(scene.plate_image)
-            if scene.plate_image and Path(scene.plate_image).exists()
+        spatial_anchor_p = (
+            keyframes_by_shot.get(shot.spatial_anchor_from_shot_id)
+            if shot.spatial_anchor_from_shot_id
             else None
+        )
+        plate_sha = (
+            sha256_file(spatial_anchor_p)
+            if spatial_anchor_p is not None and spatial_anchor_p.exists()
+            else (
+                sha256_file(scene.plate_image)
+                if scene.plate_image and Path(scene.plate_image).exists()
+                else None
+            )
         )
         digest = compute_stage_digest(
             {
                 "shot_id": shot.id,
                 "backend": cfg.keyframe.backend,
                 "scene_plate_sha": plate_sha,
+                "spatial_anchor_from": shot.spatial_anchor_from_shot_id,
                 "char_view_shas": char_view_shas,
                 "chars": shot.character_ids,
                 "hidden": shot.hidden_face_ids,
@@ -431,6 +447,7 @@ def run_stage3_keyframes(
                 client,
                 dest,
                 carry_frame_candidate=None,
+                spatial_anchor_path=spatial_anchor_p,
                 ocr_gate=text_gate,
                 id_gate=face_gate,
             )

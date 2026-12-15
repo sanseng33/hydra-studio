@@ -90,7 +90,7 @@ def _evaluate_clip_qa(
         min_similarity=cfg.qa.min_arcface_sim,
     )
 
-    allow_zoom = bool(_INTENTIONAL_ZOOM_RE.search(shot.camera_move))
+    allow_zoom = (not cfg.h3.strict_constant_focal_length) and bool(_INTENTIONAL_ZOOM_RE.search(shot.camera_move))
     zoom_v = (
         ZoomCreepVerdict(True, 1.0, 1.0, 1.0, "")
         if allow_zoom
@@ -220,6 +220,7 @@ def run_stage4_and_5_render(
             realism_triggers=active_triggers,
             cinematic_realism=cfg.h3.cinematic_realism_prompt,
             ref_card_char_ids={c.id for c in ref_card_chars},
+            strict_constant_focal_length=cfg.h3.strict_constant_focal_length,
         )
 
         # Determine opening <Picture 1>: photometrically-verified carry tail OR Stage 3 keyframe
@@ -249,7 +250,7 @@ def run_stage4_and_5_render(
             else:
                 carry_source_note = f"carry_rejected_reanchored({drift.reason})"
 
-        allow_zoom = bool(_INTENTIONAL_ZOOM_RE.search(shot.camera_move))
+        allow_zoom = (not cfg.h3.strict_constant_focal_length) and bool(_INTENTIONAL_ZOOM_RE.search(shot.camera_move))
         use_tail_lock = (
             cfg.h3.lock_tail_frame_scale
             and cfg.h3.visual_guide_mode != "none"
@@ -264,6 +265,7 @@ def run_stage4_and_5_render(
                 "opening_sha": sha256_file(opening_png),
                 "lock_tail_frame_scale": use_tail_lock,
                 "visual_guide_mode": cfg.h3.visual_guide_mode,
+                "strict_constant_focal_length": cfg.h3.strict_constant_focal_length,
                 "frames": shot.timeline.target_frames,
                 "audio_sha": (
                     sha256_file(shot.timeline.master_shot_wav_path)

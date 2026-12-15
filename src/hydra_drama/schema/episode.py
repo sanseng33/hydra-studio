@@ -153,6 +153,13 @@ class ShotSpec(BaseModel):
     dialogue_turns: list[DialogueTurn] = Field(default_factory=list)
     continuity_mode: ContinuityMode = "fresh_anchor"
     carry_from_shot_id: str | None = None
+    spatial_anchor_from_shot_id: str | None = Field(
+        default=None,
+        description=(
+            "Reuse an earlier shot's verified Stage 3 keyframe as <Picture 1> spatial reference so "
+            "same-room/same-car cutbacks preserve exact furniture, seating layout, lighting, and props"
+        ),
+    )
     nominal_duration_sec: float = Field(default=4.0, gt=0.0)
     edit_trim_head_sec: float = Field(
         default=0.0,
@@ -306,6 +313,17 @@ class HydraEpisodeSpec(BaseModel):
                 raise ValueError(
                     f"Shot {shot.id} carry_from_shot_id={shot.carry_from_shot_id!r} does not exist in episode"
                 )
+            if shot.spatial_anchor_from_shot_id:
+                if shot.spatial_anchor_from_shot_id not in seen_ids:
+                    raise ValueError(
+                        f"Shot {shot.id} spatial_anchor_from_shot_id={shot.spatial_anchor_from_shot_id!r} "
+                        "does not exist in episode"
+                    )
+                if shot_order[shot.spatial_anchor_from_shot_id] >= shot_order[shot.id]:
+                    raise ValueError(
+                        f"Shot {shot.id} spatial_anchor_from_shot_id={shot.spatial_anchor_from_shot_id!r} "
+                        "must reference an earlier shot"
+                    )
         for cue in self.music_cues:
             if cue.start_shot_id not in shot_order or cue.end_shot_id not in shot_order:
                 raise ValueError(

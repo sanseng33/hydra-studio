@@ -80,16 +80,38 @@ def resolve_episode_edit_plan(
         total_f = int(shot.timeline.target_frames)
         min_vis_f = min(total_f, max(12, round(0.65 * fps)))
 
+        # Identify seamless `bounded_carry` handoff boundaries so Stage 6 NEVER trims away the exact
+        # carried last frame of Shot A or carried opening frame 0 of Shot B!
+        prev_shot = spec.shots[idx - 1] if idx > 0 else None
+        next_shot = spec.shots[idx + 1] if idx + 1 < n_shots else None
+        is_carry_in = (
+            shot.continuity_mode == "bounded_carry"
+            and prev_shot is not None
+            and shot.carry_from_shot_id == prev_shot.id
+        )
+        is_carry_out = (
+            next_shot is not None
+            and next_shot.continuity_mode == "bounded_carry"
+            and next_shot.carry_from_shot_id == shot.id
+        )
+
         # 1. Head trim (Trim-on-Action) + J-cut lead-in
         trim_head_sec = shot.edit_trim_head_sec
-        if trim_head_sec <= 0.0 and default_trim_head_sec > 0.0 and idx > 0:
+        if trim_head_sec <= 0.0 and default_trim_head_sec > 0.0 and idx > 0 and not is_carry_in:
             trim_head_sec = default_trim_head_sec
-        trim_head_f = round(trim_head_sec * fps)
+        trim_head_f = 0 if (is_carry_in and shot.edit_trim_head_sec <= 0.0) else round(trim_head_sec * fps)
 
         lead_sec = shot.audio_lead_in_sec
-        if enable_jl_cuts and lead_sec <= 0.0 and default_j_cut_sec > 0.0 and idx > 0 and shot.dialogue_turns:
+        if (
+            enable_jl_cuts
+            and lead_sec <= 0.0
+            and default_j_cut_sec > 0.0
+            and idx > 0
+            and not is_carry_in
+            and shot.dialogue_turns
+        ):
             lead_sec = default_j_cut_sec
-        lead_f = round(lead_sec * fps) if (enable_jl_cuts and idx > 0 and lead_sec > 0.0) else 0
+        lead_f = round(lead_sec * fps) if (enable_jl_cuts and idx > 0 and not is_carry_in and lead_sec > 0.0) else 0
 
         aud_shift_f = 0
         if lead_f > 0:
@@ -106,8 +128,10 @@ def resolve_episode_edit_plan(
 
         trim_head_f = max(0, min(trim_head_f, max(0, total_f - min_vis_f)))
 
-        # 2. Tail trim (explicit OR automatic dead-tail trim after speech settles)
-        if shot.edit_trim_tail_sec > 0.0:
+        # 2. Tail trim (explicit OR automatic dead-tail trim after speech settles; disabled on `is_carry_out`)
+        if is_carry_out and shot.edit_trim_tail_sec <= 0.0:
+            trim_tail_f = 0
+        elif shot.edit_trim_tail_sec > 0.0:
             trim_tail_f = round(shot.edit_trim_tail_sec * fps)
         elif auto_trim_dead_tails and shot.dialogue_turns:
             last_speech_end = max(

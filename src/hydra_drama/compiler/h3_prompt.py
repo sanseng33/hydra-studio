@@ -108,6 +108,7 @@ def compile_h3_omniref_prompt(
     realism_triggers: list[str] | None = None,
     cinematic_realism: bool = False,
     ref_card_char_ids: set[str] | None = None,
+    strict_constant_focal_length: bool = False,
 ) -> CompiledH3Prompt:
     """Compile positive & negative prompts and audio-attachment decision for `MiniMaxH3ReferenceToVideo`."""
     if shot.timeline is None:
@@ -117,7 +118,7 @@ def compile_h3_omniref_prompt(
     attach_audio = mode in ("onscreen_dialogue", "alternating_dialogue")
     grid_sec = shot.timeline.grid_duration_sec
     card_ids = ref_card_char_ids if ref_card_char_ids is not None else set()
-    allow_zoom = bool(_INTENTIONAL_ZOOM_RE.search(shot.camera_move))
+    allow_zoom = (not strict_constant_focal_length) and bool(_INTENTIONAL_ZOOM_RE.search(shot.camera_move))
 
     subject_map: dict[str, int] = {}
     subj_def_lines = [
