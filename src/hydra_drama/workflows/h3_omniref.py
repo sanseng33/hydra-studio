@@ -302,7 +302,12 @@ def build_h3_omniref_workflow(
             graph["144"] = {"class_type": "MiniMaxH3AddGuide", "inputs": up_guide_inputs}
             pass2_pos_tail = "144"
 
-        if tail_keyframe_remote is not None and h3_cfg.visual_guide_mode != "none" and h3_cfg.lock_tail_frame_scale:
+        if (
+            tail_keyframe_remote is not None
+            and h3_cfg.visual_guide_mode != "none"
+            and h3_cfg.lock_tail_frame_scale
+            and not h3_cfg.tail_guide_pass1_only
+        ):
             graph["144t"] = {
                 "class_type": "MiniMaxH3AddGuide",
                 "inputs": {

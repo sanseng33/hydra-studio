@@ -137,6 +137,7 @@ class H3EngineConfig(BaseModel):
     cinematic_realism_prompt: bool = False
     attach_character_ref_cards: bool = False
     lock_tail_frame_scale: bool = True
+    tail_guide_pass1_only: bool = False
     strict_constant_focal_length: bool = False
     visual_guide_mode: Literal["none", "opening_only", "dual_bookend"] = "opening_only"
     audio_guide_mode: Literal["timeline_lock", "voice_timbre_act"] = "timeline_lock"

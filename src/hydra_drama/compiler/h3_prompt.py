@@ -135,9 +135,8 @@ def compile_h3_omniref_prompt(
         retention_lines = [
             (
                 "<Picture 1> ([Shot 1] master frame): framing_scale_and_actors_locked - strictly maintain <Picture 1>'s "
-                "exact camera distance, focal length, subject-to-frame size ratio, furniture/room visible area, and "
-                "actor identities from 0.00s to the final frame (zero camera zoom-in, zero dolly push-in, zero re-cropping "
-                "into a tight facial close-up)."
+                "exact stationary tripod position, constant prime focal length, fixed framing boundaries, furniture/room "
+                "visible area, subject-to-frame scale, and actor identities from 0.00s to the final frame."
             )
         ]
 
@@ -173,8 +172,8 @@ def compile_h3_omniref_prompt(
                 )
             retention_lines.append(
                 f"<Subject {idx}>（{char.display_name}，in <Picture 1>）: natural_in_place_acting - "
-                "keep the actor at the exact same camera distance and body scale as <Picture 1>, performing natural "
-                "head turns, blinks, breathing, and hand/prop interactions without the camera zooming toward their face."
+                "keep the actor at the exact same stationary camera distance and body scale as <Picture 1>, performing "
+                "natural head turns, blinks, breathing, and hand/prop interactions inside the locked tripod frame."
             )
 
     if attach_audio:
@@ -190,12 +189,14 @@ def compile_h3_omniref_prompt(
         cam_clause = f"运镜采用{shot.camera_move}"
         scale_clause = f"景别为{FRAMING_CN_LABELS[shot.framing]}"
     else:
-        if shot.camera_move in ("固定机位", ""):
-            cam_clause = "采用三脚架定焦固定机位（摄影机焦距、物距与画幅边界全程固定不动，绝不推镜或放大人物脸部）"
+        if shot.camera_move in ("固定机位", "定焦稳固机位", "") or (
+            strict_constant_focal_length and _INTENTIONAL_ZOOM_RE.search(shot.camera_move)
+        ):
+            cam_clause = "采用重型三脚架定焦固定机位（摄影机位置、定焦镜头焦距与画幅边界全程静止恒定）"
         else:
             # Strip misleading "跟拍" which H3 interprets as dolly-tracking into the speaker's face
             clean_move = shot.camera_move.replace("跟拍", "定焦微呼吸感")
-            cam_clause = f"运镜为{clean_move}（仅限原地轻微机位呼吸感，摄影机焦距与人物占画幅比例全程恒定，绝不向前推近）"
+            cam_clause = f"运镜为{clean_move}（定焦镜头原地保持稳定构图与人物占画幅比例恒定）"
         scale_clause = (
             f"景别为{FRAMING_CN_LABELS[shot.framing]}"
             if card_ids
@@ -222,7 +223,7 @@ def compile_h3_omniref_prompt(
         f"{shot.camera_angle}，{cam_clause}。场景位于{scene.environment_anchor}，{light_str}。{eyeline_rule}"
     )
 
-    beat_cam_prefix = "" if allow_zoom else "（机位画幅固定不推近）"
+    beat_cam_prefix = ""
 
     if attach_audio:
         onscreen_turns = [
@@ -284,9 +285,9 @@ def compile_h3_omniref_prompt(
 
         last_end = onscreen_turns[-1].resolved_end_sec or grid_sec
         if grid_sec - last_end > 0.08:
-            tail_scale_note = "" if allow_zoom else "保持原景别不推镜，"
+            tail_scale_note = "" if allow_zoom else "保持稳定定焦构图，"
             timeline_beats.append(
-                f"{last_end:.2f}s–{grid_sec:.2f}s：话音落下后{tail_scale_note}双唇自然收拢，沿着动作惯性与视线目标自然呼吸延续余韵，不突然僵硬偏头看向空处"
+                f"{last_end:.2f}s–{grid_sec:.2f}s：话音落下后{tail_scale_note}双唇自然收拢，沿着动作惯性与视线目标自然呼吸延续余韵"
             )
         action_body = "；".join(timeline_beats) + "。"
         soundscape = "自然松弛的真实现场同期戏剧对白、细微衣物摩擦与环境底噪，无任何播音腔念白或多余杂音。"
@@ -316,8 +317,8 @@ def compile_h3_omniref_prompt(
     lock_clause_en = (
         ""
         if allow_zoom
-        else "Locked constant focal length and fixed camera distance matching <Picture 1> from start to finish "
-        "(strictly NO camera zoom-in, NO dolly push-in, NO creeping into facial close-up). "
+        else "Locked constant focal length on a static locked-off heavy tripod camera, stationary viewpoint, "
+        "and stable composition matching <Picture 1> from start to finish. "
     )
 
     if cinematic_realism:

@@ -94,7 +94,59 @@ def test_strict_constant_focal_length_blocks_zoom_even_if_move_mentions_push() -
         strict_constant_focal_length=True,
     )
     assert ZOOM_CREEP_NEGATIVE_BAN.strip(", ") in compiled.negative_prompt
-    assert "NO camera zoom-in" in compiled.positive_prompt
+    # Positive prompt MUST use clean positive tripod vocabulary and NEVER inject pink-elephant zoom words!
+    assert "static locked-off heavy tripod camera" in compiled.positive_prompt
+    low_pos = compiled.positive_prompt.lower()
+    for forbidden in ("zoom", "dolly", "push-in", "close-up", "推镜", "推近", "放大人物脸部", "怼脸"):
+        assert forbidden not in low_pos, f"Pink-elephant token {forbidden!r} leaked into positive prompt!"
+
+
+def test_pass1_only_tail_anchor_wires_pass1_without_pass2_clamp() -> None:
+    cfg = load_config(V7_PROFILE)
+    cfg.h3.lock_tail_frame_scale = True
+    cfg.h3.tail_guide_pass1_only = True
+    wf = build_h3_omniref_workflow(
+        h3_plan=_dummy_plan(),
+        h3_cfg=cfg.h3,
+        clip_name="clip.safetensors",
+        video_vae_name="vvae.safetensors",
+        audio_vae_name="avae.safetensors",
+        positive_prompt="test positive",
+        negative_prompt="test negative",
+        keyframe_remote="kf.png",
+        character_remotes=[],
+        ref_audio_remote="speech.wav",
+        width=576,
+        height=1024,
+        target_frames=124,
+        fps=24,
+        seed=42,
+        filename_prefix="test/p1_tail",
+        tail_keyframe_remote="tail.png",
+    )
+    assert "119" in wf and wf["119"]["inputs"]["frame_idx"] == -1
+    assert "144t" not in wf
+
+
+def test_ep1_v7_prompts_have_zero_pink_elephant_zoom_tokens_and_zero_prop_leaks() -> None:
+    cfg = load_config(V7_PROFILE)
+    spec = HydraEpisodeSpec.model_validate(json.loads(V7_EP1_SPEC.read_text(encoding="utf-8")))
+    spec = solve_episode_timelines(spec, cfg.timeline)
+    for shot in spec.shots:
+        compiled = compile_h3_omniref_prompt(
+            shot,
+            spec.scenes[shot.scene_id],
+            [spec.characters[cid] for cid in shot.character_ids],
+            cinematic_realism=True,
+            strict_constant_focal_length=True,
+        )
+        low_pos = compiled.positive_prompt.lower()
+        for forbidden in ("zoom", "dolly", "push-in", "close-up", "推镜", "推近", "放大人物脸部", "怼脸"):
+            assert forbidden not in low_pos, f"{shot.id} leaked pink-elephant token {forbidden!r}"
+        # Movable breakfast props MUST NEVER leak into v7-03 (phone) or v7-05 (standing father-daughter)
+        if shot.id in ("v7-03", "v7-05"):
+            assert "烤吐司" not in compiled.positive_prompt
+            assert "牛奶杯" not in compiled.positive_prompt
 
 
 def test_ep1_v7_spec_continuity_and_zero_zoom_move_invariants() -> None:

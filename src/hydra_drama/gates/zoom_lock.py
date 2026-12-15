@@ -133,12 +133,17 @@ def _estimate_outer_similarity(
 
 
 def _largest_face_width(rgb: np.ndarray, face_gate: Any | None) -> float | None:
-    """Measure largest detected face bbox width in pixels using ArcFace detector if loaded."""
+    """Measure largest detected face bbox width in pixels using ArcFaceIdentityGate's InsightFace detector."""
     if face_gate is None:
         return None
+    if hasattr(face_gate, "detect_face_bboxes"):
+        bboxes = face_gate.detect_face_bboxes(rgb)
+        if bboxes:
+            return max(float(b[2] - b[0]) for b in bboxes)
+        return None
     app = getattr(face_gate, "_insight_app", None)
-    if app is None and hasattr(face_gate, "_ensure_backend"):
-        face_gate._ensure_backend()
+    if app is None and hasattr(face_gate, "_ensure_embedder"):
+        face_gate._ensure_embedder()
         app = getattr(face_gate, "_insight_app", None)
     if app is None:
         return None
@@ -283,20 +288,23 @@ def check_camera_zoom_creep(
                 step_scale = float(np.hypot(mat[0, 0], mat[1, 0]))
                 max_bg_scale = max(max_bg_scale, step_scale)
 
-    # 2. Sampled face bounding-box growth (catches cases where depth-of-field blurs background corners)
+    # 2. Sampled face bounding-box growth (catches face zooms even on flat walls / soft bokeh)
     max_face_scale = 1.0
     if face_gate is not None and len(rgbs_sampled) >= 3:
-        check_indices = sorted({0, 1, len(rgbs_sampled) // 2, len(rgbs_sampled) - 2, len(rgbs_sampled) - 1})
+        n_s = len(rgbs_sampled)
+        base_indices = [0, 1]
+        later_indices = sorted({n_s // 4, n_s // 2, (3 * n_s) // 4, n_s - 2, n_s - 1})
+        later_indices = [i for i in later_indices if i >= 2]
         w0_vals = [
             fw
-            for i in check_indices[:2]
+            for i in base_indices
             if (fw := _largest_face_width(rgbs_sampled[i], face_gate)) is not None
         ]
         if w0_vals and max(w0_vals) > 12.0:
             base_fw = float(np.median(w0_vals))
             later_vals = [
                 fw
-                for i in check_indices[2:]
+                for i in later_indices
                 if (fw := _largest_face_width(rgbs_sampled[i], face_gate)) is not None
             ]
             if later_vals:

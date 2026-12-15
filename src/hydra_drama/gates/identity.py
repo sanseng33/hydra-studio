@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -48,6 +49,7 @@ class ArcFaceIdentityGate:
         require_backend: bool = False,
     ) -> None:
         self._embedder_fn = embedder_fn
+        self._insight_app: Any = None
         self._backend_name = "custom" if embedder_fn is not None else "uninitialized"
         self.require_backend = require_backend
 
@@ -60,7 +62,8 @@ class ArcFaceIdentityGate:
             from insightface.app import FaceAnalysis
 
             app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"])
-            app.prepare(ctx_id=0, det_size=(640, 640))
+            app.prepare(ctx_id=-1, det_size=(640, 640))
+            self._insight_app = app
             self._backend_name = "insightface_buffalo_l"
 
             def _extract(rgb: np.ndarray) -> list[np.ndarray]:
@@ -73,6 +76,20 @@ class ArcFaceIdentityGate:
         except (ImportError, OSError, RuntimeError):
             self._backend_name = "unavailable"
             return None
+
+    def detect_face_bboxes(self, rgb: np.ndarray) -> list[tuple[float, float, float, float]]:
+        """Detect face bounding boxes `(x1, y1, x2, y2)` in pixel coordinates using InsightFace."""
+        if self._insight_app is None and self._embedder_fn is None:
+            self._ensure_embedder()
+        if self._insight_app is None:
+            return []
+        bgr = rgb[..., ::-1].copy()
+        faces = self._insight_app.get(bgr)
+        return [
+            (float(f.bbox[0]), float(f.bbox[1]), float(f.bbox[2]), float(f.bbox[3]))
+            for f in faces
+            if getattr(f, "bbox", None) is not None
+        ]
 
     def compute_centroid(self, image_paths: list[str | Path]) -> list[float] | None:
         embedder = self._ensure_embedder()
