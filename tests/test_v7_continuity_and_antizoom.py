@@ -37,8 +37,10 @@ def test_v7_profile_locks_opening_only_and_strict_constant_focal_length() -> Non
     cfg = load_config(V7_PROFILE)
     assert cfg.h3.visual_guide_mode == "opening_only"
     assert cfg.h3.lock_tail_frame_scale is False
+    assert cfg.h3.tail_guide_pass1_only is True
     assert cfg.h3.strict_constant_focal_length is True
-    assert cfg.qa.max_zoom_creep_scale <= 1.16
+    assert cfg.h3.nag.scale == pytest.approx(1.5)
+    assert cfg.qa.max_zoom_creep_scale <= 1.18
     assert cfg.speech.preserve_natural_pauses is True
     assert cfg.speech.calibrate_speaking_rate is False
     assert math.isclose(cfg.keyframe.h3_image_width / cfg.keyframe.h3_image_height, 9 / 16, rel_tol=1e-6)

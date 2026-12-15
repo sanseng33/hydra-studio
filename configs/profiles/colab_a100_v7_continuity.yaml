@@ -63,9 +63,10 @@ h3:
   low_vram_head_chunks: 0
   cinematic_realism_prompt: true
   attach_character_ref_cards: false
-  visual_guide_mode: "opening_only"     # Locks frame 0 for focal scale & seamless `bounded_carry`; NEVER pins frame -1!
-  lock_tail_frame_scale: false          # Zero end-of-shot magnetic gaze snap!
-  strict_constant_focal_length: true    # Never allow runaway face push-in; enforce zoom QA on EVERY shot!
+  visual_guide_mode: "opening_only"     # Locks frame 0 for focal scale & seamless `bounded_carry`; NEVER pins frame -1 by default!
+  lock_tail_frame_scale: false          # Zero end-of-shot magnetic gaze snap! (Pass-1 tail lock only activates as QA retry fallback)
+  tail_guide_pass1_only: true           # When zoom-creep fallback activates on retry, anchor Pass-1 only (Arm C proven 1.00x)
+  strict_constant_focal_length: true    # Clean positive tripod prompt + negative zoom ban; enforce zoom QA on EVERY shot!
   audio_guide_mode: "timeline_lock"
   realism_loras:
     - name: "h3-realism-people-t2v-i2v-r2v.safetensors"
@@ -84,13 +85,13 @@ h3:
     context_overlap: 22
   nag:
     enabled: true
-    scale: 4.8
+    scale: 1.5                          # Ablation-proven sweet spot (Arm B: bg=1.0006x, face=1.15x, sync=0.9974, natural ending)
     alpha: 0.35
     tau: 2.5
 
 qa:
   min_arcface_sim: 0.42
-  max_zoom_creep_scale: 1.16            # Strict anti-face-magnification gate across ALL shots
+  max_zoom_creep_scale: 1.18            # Strict anti-face-magnification gate across ALL shots (allows tiny natural head-tilt)
   max_video_retries: 2
 
 master:

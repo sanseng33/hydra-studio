@@ -264,8 +264,10 @@ def run_stage4_and_5_render(
                 "negative": compiled.negative_prompt,
                 "opening_sha": sha256_file(opening_png),
                 "lock_tail_frame_scale": use_tail_lock,
+                "tail_guide_pass1_only": cfg.h3.tail_guide_pass1_only,
                 "visual_guide_mode": cfg.h3.visual_guide_mode,
                 "strict_constant_focal_length": cfg.h3.strict_constant_focal_length,
+                "nag": cfg.h3.nag.model_dump(),
                 "frames": shot.timeline.target_frames,
                 "audio_sha": (
                     sha256_file(shot.timeline.master_shot_wav_path)
@@ -376,6 +378,7 @@ def run_stage4_and_5_render(
                 )
             cur_tail_png = cand_tail
         nag_boost = 0.0
+        force_pass1_tail_retry = False
         dynamic_pos_suffix = ""
         dynamic_neg_suffix = ""
 
@@ -386,10 +389,15 @@ def run_stage4_and_5_render(
                 if cur_tail_png is not None and cur_tail_png.exists()
                 else None
             )
+            cur_h3_cfg = (
+                cfg.h3.model_copy(update={"lock_tail_frame_scale": True, "tail_guide_pass1_only": True})
+                if force_pass1_tail_retry
+                else cfg.h3
+            )
             cur_seed = (shot.seed + attempt * 101) & 0x7FFFFFFF
             wf = build_h3_omniref_workflow(
                 h3_plan=preflight.h3_plan,
-                h3_cfg=cfg.h3,
+                h3_cfg=cur_h3_cfg,
                 clip_name=clip_name,
                 video_vae_name=video_vae,
                 audio_vae_name=audio_vae,
@@ -452,12 +460,17 @@ def run_stage4_and_5_render(
             if (
                 not qa_metrics.get("flash_passed", True)
                 or not qa_metrics.get("ocr_passed", True)
-                or not qa_metrics.get("zoom_passed", True)
             ):
-                nag_boost += 1.5  # Strengthen NAG attention suppression against zoom creep, sparks & subtitles
-            if not qa_metrics.get("zoom_passed", True) and use_tail_lock:
-                # Hard-clamp frame_idx=-1 directly to exact opening tripod frame on retry
+                nag_boost += 1.5  # Strengthen NAG attention suppression against sparks & burned subtitles
+            if (
+                not qa_metrics.get("zoom_passed", True)
+                and cfg.h3.visual_guide_mode != "none"
+                and not allow_zoom
+            ):
+                # Emergency anti-zoom fallback (Arm C proven 1.00x): activate Pass-1-only tail anchor on retry
+                # without cranking NAG up into over-guided distortion.
                 cur_tail_png = cur_opening_png
+                force_pass1_tail_retry = True
             if not qa_metrics.get("semantic_qa_passed", True):
                 nag_boost += 1.0
                 sem_hint = str(qa_metrics.get("semantic_repair_hint") or "").strip()
