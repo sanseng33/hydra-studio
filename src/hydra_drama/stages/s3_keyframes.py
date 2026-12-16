@@ -12,6 +12,7 @@ from ..comfy.client import ComfyHttpClient
 from ..comfy.preflight import PreflightReport
 from ..compiler.h3_prompt import _INTENTIONAL_ZOOM_RE
 from ..config import HydraConfig
+from ..gates.eyeline import check_eyeline_and_framing
 from ..gates.identity import ArcFaceIdentityGate
 from ..gates.ocr_logo import CleanTextGate
 from ..gates.photometric import check_carry_photometric_drift, load_rgb_uint8
@@ -61,6 +62,17 @@ def render_storyboard_contact_sheet(
     dest.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(dest, format="PNG")
     return dest
+
+
+def effective_hidden_face_ids(shot: ShotSpec) -> set[str]:
+    """Return character IDs whose faces are intentionally turned away/blurred (including OTS foreground)."""
+    hidden = set(shot.hidden_face_ids)
+    if len(shot.character_ids) >= 2:
+        if shot.two_shot_staging == "ots_left_to_right":
+            hidden.add(shot.character_ids[0])
+        elif shot.two_shot_staging == "ots_right_to_left":
+            hidden.add(shot.character_ids[1])
+    return hidden
 
 
 def synthesize_single_shot_keyframe(
@@ -121,14 +133,25 @@ def synthesize_single_shot_keyframe(
     expected_centroids: dict[str, list[float]] = {}
 
     use_h3_img = cfg.keyframe.backend == "minimax_h3_image"
-    for cid in shot.character_ids[:2]:
+    eff_hidden = effective_hidden_face_ids(shot)
+    for slot_idx, cid in enumerate(shot.character_ids[:2]):
         char = spec.characters[cid]
-        is_hidden = cid in shot.hidden_face_ids
-        if use_h3_img and not is_hidden and "closeup_front" in char.views and Path(char.views["closeup_front"]).exists():
-            # Always feed high-resolution `closeup_front` face/collar anchor into 4.2MP H3-Image so
-            # facial bone-structure tokens never degrade on `ms`/`fs` two-shots!
-            view_path: str | None = char.views["closeup_front"]
-        else:
+        is_hidden = cid in eff_hidden
+        view_path: str | None = None
+        if is_hidden:
+            _, view_path = char.resolve_view_asset(shot.framing, shot.camera_angle, hidden_face=True)
+            if not view_path or not Path(view_path).exists():
+                _, view_path = char.resolve_view_asset(shot.framing, shot.camera_angle, hidden_face=False)
+        elif use_h3_img:
+            # For 2-person non-OTS shots, prefer directional 3/4 view matching facing side when available
+            # so Stage 3 doesn't paste two frontal mugshots into a 45-deg poster stare!
+            if len(shot.character_ids) >= 2 and shot.two_shot_staging not in ("ots_left_to_right", "ots_right_to_left"):
+                pref_view = "closeup_3q_right" if slot_idx == 0 else "closeup_3q_left"
+                if pref_view in char.views and Path(char.views[pref_view]).exists():
+                    view_path = char.views[pref_view]
+            if not view_path and "closeup_front" in char.views and Path(char.views["closeup_front"]).exists():
+                view_path = char.views["closeup_front"]
+        if not view_path:
             _, view_path = char.resolve_view_asset(shot.framing, shot.camera_angle, hidden_face=is_hidden)
         if not view_path or not Path(view_path).exists():
             raise RuntimeError(f"Character {cid} has no resolved view image for shot {shot.id}")
@@ -205,9 +228,25 @@ def synthesize_single_shot_keyframe(
             [rgb],
             expected_centroids,
             min_similarity=cfg.keyframe.min_arcface_sim,
+            pose_aware=True,
+        )
+        eyeline_verdict = check_eyeline_and_framing(
+            rgb,
+            expected_char_count=len(shot.character_ids[:2]),
+            hidden_face_count=len(eff_hidden & set(shot.character_ids[:2])),
+            framing=shot.framing,
+            two_shot_staging=shot.two_shot_staging,
+            has_dialogue=bool(shot.dialogue_turns),
+            face_gate=face_gate,
         )
         min_id_sim = min(id_verdict.matched_scores.values()) if id_verdict.matched_scores else 1.0
-        cand_rank = min_id_sim + (0.5 if ocr_verdict.passed else 0.0)
+        # Prioritize valid 3D eye-line geometry (+2.0) strictly above raw frontal ArcFace similarity so
+        # genuine face-to-face profile shots ALWAYS beat camera-facing 45-degree poster stares!
+        cand_rank = (
+            (2.0 if eyeline_verdict.passed else 0.0)
+            + (0.5 if ocr_verdict.passed else 0.0)
+            + min_id_sim
+        )
         last_metrics = {
             "source": "fresh_anchor_h3_image" if use_h3_img else "fresh_anchor_qwen2511",
             "attempt": attempt + 1,
@@ -216,12 +255,16 @@ def synthesize_single_shot_keyframe(
             "ocr_passed": ocr_verdict.passed,
             "identity_passed": id_verdict.passed,
             "identity_scores": id_verdict.matched_scores,
+            "identity_yaws": id_verdict.matched_yaws,
+            "eyeline_passed": eyeline_verdict.passed,
+            "eyeline_reasons": eyeline_verdict.reasons,
+            "max_face_h_ratio": eyeline_verdict.max_face_h_ratio,
         }
         if cand_rank > best_score:
             best_score = cand_rank
             best_bytes = dest_png.read_bytes()
             best_metrics = dict(last_metrics)
-        if ocr_verdict.passed and id_verdict.passed:
+        if ocr_verdict.passed and id_verdict.passed and eyeline_verdict.passed:
             return dest_png, last_metrics
 
     if best_bytes is not None:
@@ -424,7 +467,8 @@ def run_stage3_keyframes(
                 "spatial_anchor_from": shot.spatial_anchor_from_shot_id,
                 "char_view_shas": char_view_shas,
                 "chars": shot.character_ids,
-                "hidden": shot.hidden_face_ids,
+                "hidden": sorted(effective_hidden_face_ids(shot)),
+                "two_shot_staging": shot.two_shot_staging,
                 "framing": shot.framing,
                 "angle": shot.camera_angle,
                 "action": shot.blocking_and_action,

@@ -9,6 +9,7 @@ from ..comfy.client import ComfyHttpClient
 from ..comfy.preflight import PreflightReport
 from ..compiler.h3_prompt import _INTENTIONAL_ZOOM_RE, compile_h3_omniref_prompt
 from ..config import HydraConfig
+from ..gates.eyeline import check_video_eyeline_and_empty_gate
 from ..gates.identity import ArcFaceIdentityGate
 from ..gates.media_probe import (
     AudioEnvelopeVerdict,
@@ -25,10 +26,15 @@ from ..gates.photometric import (
     check_video_flash_and_burn,
     load_rgb_uint8,
 )
+from ..gates.temporal import check_temporal_integrity
 from ..gates.zoom_lock import ZoomCreepVerdict, check_camera_zoom_creep
 from ..schema.episode import HydraEpisodeSpec, ShotSpec
 from ..schema.manifest import ArtifactRecord, RunManifest, compute_stage_digest, sha256_file
-from ..stages.s3_keyframes import synthesize_single_shot_keyframe, synthesize_tail_scale_anchor
+from ..stages.s3_keyframes import (
+    effective_hidden_face_ids,
+    synthesize_single_shot_keyframe,
+    synthesize_tail_scale_anchor,
+)
 from ..vlm.qwen4_director import Qwen4DirectorClient
 from ..workflows.h3_omniref import build_h3_omniref_workflow
 
@@ -64,7 +70,7 @@ def _evaluate_clip_qa(
     ):
         audio_env_v = check_audio_envelope_sync(clip_path, shot.timeline.master_shot_wav_path)
 
-    frames = sample_video_frames_rgb(clip_path, max_samples=max(cfg.qa.ocr_sample_frames, 10))
+    frames = sample_video_frames_rgb(clip_path, max_samples=max(cfg.qa.ocr_sample_frames, 14))
     if not frames:
         return grid_v.passed and audio_env_v.passed, {
             "grid": grid_v.reason,
@@ -77,17 +83,20 @@ def _evaluate_clip_qa(
         max_frame_luma_jump=cfg.qa.max_frame_luma_jump,
         max_yellow_burn_ratio=cfg.qa.max_yellow_burn_ratio,
     )
-    ocr_v = text_gate.check_frames(frames[: cfg.qa.ocr_sample_frames])
+    # Dense full-clip OCR scan (prevents mid-clip hallucinated text papers / coat badges from slipping through!)
+    ocr_v = text_gate.check_frames(frames)
 
+    eff_hidden = effective_hidden_face_ids(shot)
     expected_centroids = {
         cid: spec.characters[cid].arcface_centroid
         for cid in shot.character_ids[:2]
-        if cid not in shot.hidden_face_ids and spec.characters[cid].arcface_centroid
+        if cid not in eff_hidden and spec.characters[cid].arcface_centroid
     }
     id_v = face_gate.verify_frames(
         frames,
         expected_centroids,  # type: ignore[arg-type]
         min_similarity=cfg.qa.min_arcface_sim,
+        pose_aware=True,
     )
 
     allow_zoom = (not cfg.h3.strict_constant_focal_length) and bool(_INTENTIONAL_ZOOM_RE.search(shot.camera_move))
@@ -100,6 +109,17 @@ def _evaluate_clip_qa(
             face_gate=face_gate,
         )
     )
+
+    eyeline_v = check_video_eyeline_and_empty_gate(
+        str(clip_path),
+        expected_char_count=len(shot.character_ids[:2]),
+        hidden_face_count=len(eff_hidden & set(shot.character_ids[:2])),
+        framing=shot.framing,
+        two_shot_staging=shot.two_shot_staging,
+        has_dialogue=bool(shot.dialogue_turns),
+        face_gate=face_gate,
+    )
+    temporal_v = check_temporal_integrity(clip_path)
 
     director = vlm_director or Qwen4DirectorClient(cfg.director_vlm)
     sem_v = director.audit_rendered_clip_acting(
@@ -121,6 +141,8 @@ def _evaluate_clip_qa(
         and ocr_v.passed
         and id_v.passed
         and zoom_v.passed
+        and eyeline_v.passed
+        and temporal_v.passed
         and sem_v.passed
     )
     metrics: dict[str, Any] = {
@@ -137,10 +159,18 @@ def _evaluate_clip_qa(
         "ocr_hits": ocr_v.hits[:3],
         "identity_passed": id_v.passed,
         "identity_scores": id_v.matched_scores,
+        "identity_yaws": id_v.matched_yaws,
         "zoom_passed": zoom_v.passed,
         "zoom_effective_scale": zoom_v.effective_scale,
         "zoom_bg_scale": zoom_v.max_bg_scale,
         "zoom_face_scale": zoom_v.max_face_scale,
+        "eyeline_passed": eyeline_v.passed,
+        "eyeline_reasons": eyeline_v.reasons,
+        "temporal_passed": temporal_v.passed,
+        "temporal_reasons": temporal_v.reasons,
+        "temporal_min_sharp_ratio": temporal_v.min_sharpness_ratio,
+        "temporal_max_l1": temporal_v.max_frame_l1,
+        "temporal_frozen_ratio": temporal_v.frozen_ratio,
         "semantic_qa_passed": sem_v.passed,
         "semantic_qa_skipped": sem_v.skipped,
         "semantic_defects": sem_v.defects[:4],
@@ -155,6 +185,8 @@ def _evaluate_clip_qa(
                 ocr_v.reason,
                 id_v.reason,
                 zoom_v.reason,
+                "; ".join(eyeline_v.reasons),
+                "; ".join(temporal_v.reasons),
                 sem_reason,
             )
             if r
@@ -267,6 +299,7 @@ def run_stage4_and_5_render(
                 "tail_guide_pass1_only": cfg.h3.tail_guide_pass1_only,
                 "visual_guide_mode": cfg.h3.visual_guide_mode,
                 "strict_constant_focal_length": cfg.h3.strict_constant_focal_length,
+                "two_shot_staging": shot.two_shot_staging,
                 "nag": cfg.h3.nag.model_dump(),
                 "frames": shot.timeline.target_frames,
                 "audio_sha": (
@@ -415,6 +448,7 @@ def run_stage4_and_5_render(
                 tail_keyframe_remote=tail_remote,
                 nag_scale_override=cfg.h3.nag.scale + nag_boost,
                 is_closeup=is_closeup,
+                is_empty_shot=(len(shot.character_ids) == 0),
             )
             pid = client.queue_prompt(wf)
             hist = client.wait_for_history(pid)

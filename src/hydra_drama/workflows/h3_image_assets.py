@@ -240,48 +240,105 @@ def build_h3_image_keyframe_workflow(
             f"Scene action & staging: {shot.blocking_and_action}. Lighting: {light_clause}. {ANTI_CGI_ROOM_EN}"
         )
     else:
+        staging = shot.two_shot_staging
+        if len(char_refs_remote) >= 2 and staging == "auto":
+            staging = "diagonal_depth"
+
         char_clauses: list[str] = []
         for idx, (char, ref_remote, is_hidden) in enumerate(char_refs_remote[:2], start=2):
             refs.append(ref_remote)
             app = char.appearance_description(shot.framing, hidden_face=is_hidden)
-            if is_hidden:
+            is_left_slot = idx == 2
+            if is_hidden or (staging == "ots_left_to_right" and is_left_slot) or (
+                staging == "ots_right_to_left" and not is_left_slot
+            ):
+                side = "left foreground edge" if is_left_slot else "right foreground edge"
+                face_dir = "deep-right toward the midground partner" if is_left_slot else "deep-left toward the midground partner"
                 char_clauses.append(
-                    f"place the person from <Picture {idx}> ({char.display_name}, {app}) seen from behind with face out of frame"
+                    f"place {char.display_name} from <Picture {idx}> ({app}) in the {side} as an over-the-shoulder "
+                    f"foreground anchor seen from behind (back of head and shoulder softly out of focus, facing {face_dir}, "
+                    f"face turned away from camera)"
                 )
-            else:
-                pos_hint = (
-                    "on the left half of the frame in open three-quarter angle"
-                    if len(char_refs_remote) >= 2 and idx == 2
-                    else (
-                        "on the right half of the frame in open three-quarter angle"
-                        if len(char_refs_remote) >= 2 and idx == 3
-                        else "in natural three-quarter angle"
+            elif len(char_refs_remote) >= 2:
+                if staging == "ots_left_to_right":
+                    pos_hint = (
+                        "in the right midground facing 20-30 degrees camera-left, looking straight across into the "
+                        "foreground-left partner's eyes"
                     )
-                )
+                elif staging == "ots_right_to_left":
+                    pos_hint = (
+                        "in the left midground facing 20-30 degrees camera-right, looking straight across into the "
+                        "foreground-right partner's eyes"
+                    )
+                elif staging == "over_bedside":
+                    pos_hint = (
+                        "seated/standing higher on the left side leaning gently forward with head tilted clearly "
+                        "downward 30-45 degrees looking directly down at the lying partner's face on the pillow"
+                        if is_left_slot
+                        else "lying resting on the pillow on the lower right side of the frame"
+                    )
+                elif staging == "profile_face_to_face":
+                    pos_hint = (
+                        "on the left half turned 75-90 degrees in true right-facing profile looking straight across "
+                        "into the right partner's eyes"
+                        if is_left_slot
+                        else "on the right half turned 75-90 degrees in true left-facing profile looking straight across "
+                        "into the left partner's eyes"
+                    )
+                else:  # diagonal_depth (staggered foreground/background depth so sightlines truly meet!)
+                    pos_hint = (
+                        "closer to the camera in the left foreground turned 75-88 degrees inward to camera-right, "
+                        "facing deep-right directly into the midground partner's eyes"
+                        if is_left_slot
+                        else "one step deeper in the right midground angled 20-35 degrees camera-left, looking "
+                        "directly forward-left into the foreground-left partner's eyes"
+                    )
                 char_clauses.append(
                     f"place the exact same real human actor from <Picture {idx}> ({char.display_name}, {pos_hint}), "
                     f"strictly preserving <Picture {idx}>'s exact facial bone structure, eye shape, nose bridge, "
                     f"hairstyle, and exact age (zero face blending or age drift between subjects!), dressed in {app}"
                 )
+            else:
+                char_clauses.append(
+                    f"place the exact same real human actor from <Picture {idx}> ({char.display_name}, in natural "
+                    f"off-axis angle), strictly preserving <Picture {idx}>'s exact facial bone structure, eye shape, "
+                    f"nose bridge, hairstyle, and exact age, dressed in {app}"
+                )
         joined = "; ".join(char_clauses)
         if shot.eyeline_target:
             gaze_rule = (
-                f"Eye-line & open three-quarter rule: {shot.eyeline_target}; keep each actor's face in open "
-                f"three-quarter view (~25-35 degrees off-camera so both eyes, nose bridge, and jawline remain "
-                f"clearly recognizable — NEVER flat 90-degree ear-profile that hides half the face, and NEVER "
-                f"staring into the camera lens)."
+                f"Strict 3D eye-line geometry: {shot.eyeline_target}. Eyes and head orientation MUST physically "
+                f"align with that target in 3D space (never standing side-by-side staring 45 degrees toward camera)."
             )
         elif len(char_refs_remote) >= 2:
-            gaze_rule = (
-                "Eye-line & open three-quarter rule: both actors are staged in cinema open three-quarter view "
-                "(faces ~30 degrees toward camera so both eyes and facial bone structure are clearly visible, "
-                "NEVER flat 90-degree side profile), with eye-lines angled across to each other or shared props "
-                "(strictly NEVER looking into the camera lens)."
-            )
+            if staging in ("ots_left_to_right", "ots_right_to_left"):
+                gaze_rule = (
+                    "Strict 3D over-the-shoulder eye-line: midground actor's eyes lock directly onto the foreground "
+                    "partner's eyes across the depth axis (foreground partner is seen from behind; zero side-by-side "
+                    "poster pose, never staring into the camera lens)."
+                )
+            elif staging == "over_bedside":
+                gaze_rule = (
+                    "Strict 3D vertical bedside eye-line: the seated/standing actor's head is pitched clearly downward "
+                    "(30-45 degrees down) with eyes locked directly onto the lying patient's face on the pillow below "
+                    "(never level-headed staring forward past the lens)."
+                )
+            elif staging == "profile_face_to_face":
+                gaze_rule = (
+                    "Strict 3D face-to-face eye-line: both actors turn 75-90 degrees inward facing each other eye-to-eye "
+                    "across the frame (authentic profile eye contact, zero 45-degree camera-facing poster stare)."
+                )
+            else:
+                gaze_rule = (
+                    "Strict 3D diagonal-depth eye-line: foreground-left actor stands closer to camera turned 75-88 "
+                    "degrees right looking deep-right at the midground-right actor, while the midground-right actor "
+                    "looks directly forward-left into the foreground actor's eyes (staggered depth, zero shoulder-to-shoulder "
+                    "45-degree camera-facing poster stare)."
+                )
         else:
             gaze_rule = (
-                "Eye-line & fourth-wall rule: actor's eye-line is directed 20-35 degrees off-camera toward an "
-                "off-screen scene partner or prop, strictly NEVER staring straight into the camera lens."
+                "Eye-line & fourth-wall rule: actor's eye-line is directed naturally toward an off-screen partner or "
+                "physical prop, strictly never staring straight into the camera lens."
             )
         skin_cloth_en = (
             ANTI_PLASTIC_SKIN_AND_CLOTH_EN

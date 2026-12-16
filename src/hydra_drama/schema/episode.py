@@ -17,6 +17,15 @@ AudioMode = Literal[
 
 ContinuityMode = Literal["fresh_anchor", "bounded_carry"]
 
+TwoShotStaging = Literal[
+    "auto",
+    "ots_left_to_right",
+    "ots_right_to_left",
+    "diagonal_depth",
+    "profile_face_to_face",
+    "over_bedside",
+]
+
 MusicMood = Literal[
     "tragic_piano",
     "warm_acoustic",
@@ -139,6 +148,15 @@ class ShotSpec(BaseModel):
     eyeline_target: str = Field(
         default="",
         description="Explicit cinema fourth-wall eye-line target (interpersonal partner gaze or 15-35 deg off-lens target)",
+    )
+    two_shot_staging: TwoShotStaging = Field(
+        default="auto",
+        description=(
+            "3D-consistent vertical 9:16 two-person staging mode: "
+            "ots_left_to_right / ots_right_to_left (over-the-shoulder, foreground rear-3/4 blurred edge), "
+            "diagonal_depth (foreground turned 75-90 deg inward toward background facing 20-35 deg straight at foreground), "
+            "profile_face_to_face (true 75-90 deg opposing profiles), or over_bedside (seated/standing looking clearly down at lying partner)"
+        ),
     )
     lighting_override: str = Field(
         default="",

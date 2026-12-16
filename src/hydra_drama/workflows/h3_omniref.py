@@ -46,6 +46,7 @@ def build_h3_omniref_workflow(
     tail_keyframe_remote: str | None = None,
     nag_scale_override: float | None = None,
     is_closeup: bool = False,
+    is_empty_shot: bool = False,
 ) -> dict[str, Any]:
     """Construct complete ComfyUI API graph for a single joint audio-video H3 shot."""
     if (target_frames - 5) % 17 != 0:
@@ -78,11 +79,16 @@ def build_h3_omniref_workflow(
         }
         model_tail = "101"
 
-    # Optional community realism / anti-plastic LoRA stack (e.g. fal Realism-People + Facial-CloseUp)
+    # Optional community realism / anti-plastic LoRA stack (e.g. fal Realism-People + Facial-CloseUp).
+    # CRITICAL: NEVER attach portrait/people LoRAs on `empty` (0-character) architectural shots, or H3
+    # will hallucinate random people walking straight into the empty frame!
     for l_idx, lora_spec in enumerate(h3_cfg.realism_loras):
         if lora_spec.closeup_only and not is_closeup:
             continue
         if lora_spec.strength <= 0:
+            continue
+        low_name = lora_spec.name.lower()
+        if is_empty_shot and any(tok in low_name for tok in ("people", "face", "facial", "portrait", "closeup")):
             continue
         lid = f"101r{l_idx}"
         graph[lid] = {

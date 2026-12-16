@@ -42,6 +42,11 @@ ZOOM_CREEP_NEGATIVE_BAN = (
     "extreme facial macro, focal length drift, 镜头推近, 缓慢拉近脸部特写, 突然怼脸放大, 景别跳切"
 )
 
+EMPTY_SHOT_NO_HUMAN_NEGATIVE_BAN = (
+    ", person, human, man, woman, doctor, nurse, pedestrian, silhouette, face, hand, figure walking into frame, "
+    "人物, 人脸, 陌生人, 医生, 护士, 闯入镜头, 阴影人影"
+)
+
 
 @dataclass(frozen=True)
 class CompiledH3Prompt:
@@ -208,9 +213,18 @@ def compile_h3_omniref_prompt(
             f"视线调度：{shot.eyeline_target}（视线始终锚定在该真实物理目标上，台词结束后顺着情绪自然呼吸收尾，绝不突然僵硬甩头看向无关空处，绝不看镜头）。"
         )
     elif len(characters_on_screen) >= 2:
-        eyeline_rule = (
-            "视线调度：角色目光始终在彼此眉眼或手中道具之间自然流转交流，台词结束后目光自然留在对方脸上，绝不突然偏头看无关空处或镜头。"
-        )
+        if shot.two_shot_staging == "over_bedside":
+            eyeline_rule = (
+                "视线调度：床边坐立角色保持低头俯视角度，目光始终温柔定格在病枕上卧床角色的眉眼处，绝不抬头平视镜头或看向无关空处。"
+            )
+        elif shot.two_shot_staging in ("ots_left_to_right", "ots_right_to_left"):
+            eyeline_rule = (
+                "视线调度：过肩纵深对视，前景角色背侧入画，中景角色目光始终直视前景对手的眼睛交流，绝不偏头看镜头或空处。"
+            )
+        else:
+            eyeline_rule = (
+                "视线调度：两位角色保持真实的错位对视交流，目光始终直视对方眼睛或共同注视的物理目标，台词结束后目光自然留在对方脸上，绝不并排朝镜头前45度看空气。"
+            )
     elif len(characters_on_screen) == 1:
         eyeline_rule = (
             "视线调度：角色目光始终锁定画内道具或固定方位的画外对手方向，台词结束后目光自然沉静收回或轻眨眼延续情绪，绝不僵硬甩头看向无关方向或镜头。"
@@ -303,8 +317,10 @@ def compile_h3_omniref_prompt(
         action_body = f"0.00s–{grid_sec:.2f}s：{beat_cam_prefix}{sil_act}。{mouth_note}"
         soundscape = "真实克制的自然环境声效，无任何说话人声。"
 
+    is_empty = not characters_on_screen
+
     triggers_prefix = ""
-    if realism_triggers:
+    if realism_triggers and not is_empty:
         uniq = [t.strip() for t in realism_triggers if t.strip()]
         if uniq:
             triggers_prefix = ", ".join(uniq) + ". "
@@ -321,7 +337,19 @@ def compile_h3_omniref_prompt(
         "and stable composition matching <Picture 1> from start to finish. "
     )
 
-    if cinematic_realism:
+    if is_empty:
+        realism_tail = (
+            f"Single continuous unbroken empty architectural shot on a static locked-off tripod. {lock_clause_en}"
+            f"Shot on ARRI Alexa Mini LF with Cooke S4 35mm prime lens, Kodak Vision3 500T film stock. "
+            f"Pure uninhabited atmospheric location with subtle environmental motion only (rain streaks, distant "
+            f"window reflections, soft light shimmer), authentic lived-in surfaces and natural shadows."
+        )
+        extra_neg = (
+            ", 3D CGI architectural render, sterile showroom staging, 3D样板间效果图"
+            if cinematic_realism
+            else ""
+        )
+    elif cinematic_realism:
         realism_tail = (
             f"Single continuous unbroken camera take with zero internal jump cuts and strict fourth-wall eye-lines "
             f"(actors NEVER look into the camera lens). {lock_clause_en}"
@@ -341,11 +369,7 @@ def compile_h3_omniref_prompt(
         extra_neg = ""
 
     zoom_neg = "" if allow_zoom else ZOOM_CREEP_NEGATIVE_BAN
-    empty_face_neg = (
-        ", human face, floating face, upside down face, person, portrait, 人脸, 倒立人像, 人物闯入"
-        if (shot.framing == "empty" and not shot.character_ids)
-        else ""
-    )
+    empty_face_neg = EMPTY_SHOT_NO_HUMAN_NEGATIVE_BAN if is_empty else ""
 
     positive = (
         "subject_definitions:\n"
