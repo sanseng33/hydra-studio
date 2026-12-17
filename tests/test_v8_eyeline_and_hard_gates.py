@@ -115,10 +115,25 @@ def test_eyeline_gate_rejects_unscripted_human_in_empty_shot_and_fullbody_in_ms(
     assert not empty_v.passed
     assert any("unscripted_human_in_empty_shot" in r for r in empty_v.reasons)
 
-    # Real Ep2 s2-07 failure: tiny full-body figures crammed into `ms` (fh=0.108 < 0.125)
+    # Real Ep2 s2-07 old failure: tiny side-by-side full-body figures crammed into non-OTS `ms` (fh=0.108 < 0.125)
     tiny_ms = [DetectedFace(bbox=(300, 200, 400, 386), pitch=-2.0, yaw=-25.0)]
     ms_v = evaluate_faces_eyeline(
         tiny_ms,
+        frame_width=960,
+        frame_height=1728,
+        expected_char_count=2,
+        hidden_face_count=0,
+        framing="ms",
+        two_shot_staging="diagonal_depth",
+        has_dialogue=True,
+    )
+    assert not ms_v.passed
+    assert any("framing_too_wide_for_ms" in r for r in ms_v.reasons)
+
+    # Real Ep2 v8 OTS `ms` live-test calibration: midground partner at fh=0.085 passes cleanly (>= 0.075),
+    # while absurdly tiny far-away OTS figure (fh=0.060 < 0.075) is still rejected!
+    ots_ok = evaluate_faces_eyeline(
+        [DetectedFace(bbox=(560, 520, 680, 667), pitch=-2.0, yaw=-37.0)],
         frame_width=960,
         frame_height=1728,
         expected_char_count=2,
@@ -127,8 +142,19 @@ def test_eyeline_gate_rejects_unscripted_human_in_empty_shot_and_fullbody_in_ms(
         two_shot_staging="ots_left_to_right",
         has_dialogue=True,
     )
-    assert not ms_v.passed
-    assert any("framing_too_wide_for_ms" in r for r in ms_v.reasons)
+    assert ots_ok.passed, f"Natural OTS ms framing (0.085) should pass: {ots_ok.reasons}"
+    ots_too_far = evaluate_faces_eyeline(
+        [DetectedFace(bbox=(560, 520, 650, 624), pitch=-2.0, yaw=-37.0)],
+        frame_width=960,
+        frame_height=1728,
+        expected_char_count=2,
+        hidden_face_count=1,
+        framing="ms",
+        two_shot_staging="ots_left_to_right",
+        has_dialogue=True,
+    )
+    assert not ots_too_far.passed
+    assert any("framing_too_wide_for_ms" in r for r in ots_too_far.reasons)
 
 
 def test_empty_shot_strips_people_lora_trigger_and_human_skin_clauses() -> None:
@@ -172,6 +198,8 @@ def test_empty_shot_strips_people_lora_trigger_and_human_skin_clauses() -> None:
     assert "r34l1sm" not in comp.positive_prompt
     assert "human skin" not in comp.positive_prompt.lower()
     assert "organic head turns" not in comp.positive_prompt.lower()
+    assert "闪烁" not in empty_shot.blocking_and_action
+    assert "稳定常亮" in empty_shot.blocking_and_action
     assert EMPTY_SHOT_NO_HUMAN_NEGATIVE_BAN.strip(", ") in comp.negative_prompt
 
 

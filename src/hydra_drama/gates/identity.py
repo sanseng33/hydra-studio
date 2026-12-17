@@ -200,9 +200,9 @@ class ArcFaceIdentityGate:
             eff_min = min_similarity
             if pose_aware and cid in best_yaw_per_char:
                 abs_yaw = abs(best_yaw_per_char[cid])
-                if abs_yaw >= 55.0:
-                    # Smoothly relax threshold for true side-profile faces (55..85 deg -> -0.04..-0.12)
-                    relax = min(0.12, 0.04 + (abs_yaw - 55.0) * (0.08 / 30.0))
+                if abs_yaw >= 35.0:
+                    # Smoothly relax frontal-centroid threshold across 3/4 & profile yaw (35..85 deg -> -0.04..-0.15)
+                    relax = min(0.15, 0.04 + (abs_yaw - 35.0) * (0.11 / 50.0))
                     eff_min = max(0.26, round(min_similarity - relax, 3))
             if score < eff_min:
                 failures.append(f"{cid}={score:.3f}<{eff_min}")

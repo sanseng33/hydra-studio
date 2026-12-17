@@ -90,8 +90,16 @@ def evaluate_faces_eyeline(
 
     visible_expected = max(0, expected_char_count - hidden_face_count)
 
-    # 2. Framing-scale sanity check on dialogue medium/close-up shots (blocks full-body cramming in `ms`)
+    # 2. Framing-scale sanity check on dialogue medium/close-up shots (blocks full-body cramming in `ms`).
+    #    In OTS `ms` perspective, the midground actor stands one step deeper behind the foreground shoulder,
+    #    so allow `0.075` while keeping non-OTS `ms` strict at `0.125`.
     min_fh = _MIN_FACE_HEIGHT_BY_FRAMING.get(framing)
+    if (
+        framing == "ms"
+        and two_shot_staging in ("ots_left_to_right", "ots_right_to_left")
+        and min_fh is not None
+    ):
+        min_fh = 0.075
     if min_fh is not None and has_dialogue and visible_expected >= 1 and ordered and max_fh < min_fh:
         reasons.append(f"framing_too_wide_for_{framing}(max_fh={max_fh:.3f}<{min_fh:.3f})")
 

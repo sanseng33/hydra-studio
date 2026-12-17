@@ -33,7 +33,7 @@ def check_temporal_integrity(
     video_path: str | Path,
     *,
     min_sharpness_ratio_threshold: float = 0.48,
-    max_frame_spike_l1: float = 20.0,
+    max_frame_spike_l1: float = 13.5,
     max_jump12_with_blur_l1: float = 35.0,
     max_frozen_ratio: float = 0.55,
 ) -> TemporalIntegrityVerdict:
