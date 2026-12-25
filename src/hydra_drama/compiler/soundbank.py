@@ -32,7 +32,9 @@ from .audio_track import match_channels, read_wav_float32, resample_linear, writ
 from .music_director import DEFAULT_ACE_STEP_PROMPTS
 
 AUDIO_EXTENSIONS: tuple[str, ...] = (".wav", ".mp3", ".flac", ".m4a", ".ogg")
-ONESHOT_SFX_TAGS: frozenset[str] = frozenset({"teacup_set", "tire_screech", "crash_impact"})
+ONESHOT_SFX_TAGS: frozenset[str] = frozenset(
+    {"teacup_set", "tire_screech", "crash_impact", "wechat_pop", "comedy_freeze"}
+)
 
 
 def load_any_audio_stereo(path: str | Path, sample_rate: int = 48000) -> np.ndarray:
@@ -445,6 +447,10 @@ def compute_sfx_onset_sec(sfx_tag: str, shot: ShotSpec | None, duration_sec: flo
     if sfx_tag == "crash_impact":
         onset = (last_end + 0.12) if last_end > 0.3 else 1.15
         return max(0.55, min(max(0.60, duration_sec - 1.05), onset))
+    if sfx_tag == "wechat_pop":
+        return min(0.14, max(0.05, duration_sec * 0.06))
+    if sfx_tag == "comedy_freeze":
+        return min(0.20, max(0.08, duration_sec * 0.08))
     return 0.0
 
 
